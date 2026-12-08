@@ -59,6 +59,7 @@ class ConnectCenterHook(
     }
 
     private fun registerStateReceiver(context: Context) {
+        HookLogBridge.attach(context)
         val filter = IntentFilter(OriginPodsXposedEntry.ACTION_STATE_CHANGED)
         context.registerReceiver(
             object : BroadcastReceiver() {
@@ -77,13 +78,13 @@ class ConnectCenterHook(
                     if (intent.hasExtra("ringing")) {
                         ringingStates[mac] = intent.getBooleanExtra("ringing", false)
                     }
-                    module.log(Log.INFO, TAG, "received state mac=$mac L=$left R=$right B=$box mode=$mode")
+                    HookLogBridge.log(module, Log.INFO, TAG, "received state mac=$mac L=$left R=$right B=$box mode=$mode", "CC")
                 }
             },
             filter,
             Context.RECEIVER_EXPORTED,
         )
-        module.log(Log.INFO, TAG, "registered state receiver in ConnectCenter")
+        HookLogBridge.log(module, Log.INFO, TAG, "registered state receiver in ConnectCenter", "CC")
     }
 
     private fun hookControlParse() {

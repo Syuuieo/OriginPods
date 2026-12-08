@@ -15,6 +15,7 @@ object EarbudAdapterRegistry {
         ::OppoEarbudAdapter,
         ::OnePlusEarbudAdapter,
         ::XiaomiEarbudAdapter,
+        ::HuaweiCh16EarbudAdapter,
         ::HuaweiEarbudAdapter,
         ::HonorEarbudAdapter,
         ::SonyEarbudAdapter,

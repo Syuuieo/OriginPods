@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,11 +61,13 @@ data class LogEntry(
 
 /**
  * Collects OriginPods logs from cross-process broadcasts, local persisted events,
- * and on-demand system `logcat` capture (with Root fallback to app-local logcat).
+ * and on-demand system `logcat` / LSPosed log capture (with Root fallback to broadcast replay).
  */
 object OriginLogStore {
     private const val MAX_ENTRIES = 1500
     private const val LOG_FILE_NAME = "originpods-events.log"
+    private const val PREFS_NAME = "originpods_log_prefs"
+    private const val KEY_VERBOSE_PROTOCOL = "verbose_protocol_logging"
     private val LOGCAT_LINE_REGEX = Regex(
         """^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+([VDIWEFA])/([^\s(]+)\s*\(\s*\d+\):\s*(.*)$""",
     )
@@ -80,6 +83,9 @@ object OriginLogStore {
     private val _lastCaptureSource = MutableStateFlow("本地事件缓存")
     val lastCaptureSource: StateFlow<String> = _lastCaptureSource.asStateFlow()
 
+    private val _verboseProtocolLogging = MutableStateFlow(BuildConfig.DEBUG)
+    val verboseProtocolLogging: StateFlow<Boolean> = _verboseProtocolLogging.asStateFlow()
+
     @Volatile
     private var initialized = false
 
@@ -89,8 +95,18 @@ object OriginLogStore {
             if (initialized) return
             initialized = true
             val appCtx = context.applicationContext
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val verbose = prefs.getBoolean(KEY_VERBOSE_PROTOCOL, BuildConfig.DEBUG)
+            _verboseProtocolLogging.value = verbose
+            OriginDeviceSessionManager.verboseProtocolLogging = verbose
+
             loadPersistedEvents(appCtx)
             registerLogReceiver(appCtx)
+            appCtx.sendBroadcast(
+                Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
+                    putExtra("verbose_log", verbose)
+                },
+            )
             appendInternal(
                 appCtx,
                 LogLevel.INFO,
@@ -99,6 +115,28 @@ object OriginLogStore {
                 "App",
             )
         }
+    }
+
+    fun setVerboseProtocolLogging(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VERBOSE_PROTOCOL, enabled)
+            .apply()
+        _verboseProtocolLogging.value = enabled
+        OriginDeviceSessionManager.verboseProtocolLogging = enabled
+        appCtx.sendBroadcast(
+            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
+                putExtra("verbose_log", enabled)
+            },
+        )
+        appendInternal(
+            appCtx,
+            LogLevel.INFO,
+            "OriginPods.UI",
+            "Verbose protocol frame logging set to $enabled",
+            "App",
+        )
     }
 
     fun append(
@@ -113,28 +151,51 @@ object OriginLogStore {
 
     suspend fun captureSystemLogs(context: Context): String = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
+        appCtx.sendBroadcast(
+            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
+                putExtra("request_logs", true)
+                putExtra("request_state", true)
+            },
+        )
+        delay(250L)
+
         val tagsFilter =
-            "OriginPods:V OriginPods.BT:V OriginPods.CC:V OriginPods.Settings:V " +
+            "OriginPods:V OriginPods.BT:V OriginPods.RFCOMM:V OriginPods.CC:V OriginPods.Settings:V " +
                 "OriginPods.VivoTws:V OriginPods.Bridge:V OriginPods.Session:V " +
-                "OriginPods.ControlApp:V AndroidRuntime:E *:S"
+                "OriginPods.ControlApp:V LSPosed-Bridge:V AndroidRuntime:E *:S"
 
         val rootLines = runShellLogcat(
-            arrayOf("su", "-c", "logcat -d -v time -t 1000 $tagsFilter"),
+            arrayOf("su", "-c", "logcat -d -v time -t 1500 $tagsFilter"),
         )
         val (captured, sourceLabel) = if (rootLines != null) {
-            parseLogcatLines(rootLines, "Logcat(Root)") to "系统全局 Logcat (Root)"
+            val lspdLines = runShellLogcat(
+                arrayOf(
+                    "su",
+                    "-c",
+                    "ls -t /data/adb/lspd/log/modules_*.log 2>/dev/null | head -n 1 | xargs -r tail -n 300 | grep -i OriginPods",
+                ),
+            ).orEmpty()
+            val allCaptured = parseLogcatLines(rootLines, "Logcat(Root)") +
+                parseLogcatLines(lspdLines, "LSPosed")
+            allCaptured to "系统全局 Logcat + LSPosed (Root)"
         } else {
             val localLines = runShellLogcat(
-                arrayOf("logcat", "-d", "-v", "time", "-t", "400"),
+                arrayOf("logcat", "-d", "-v", "time", "-t", "500"),
             ).orEmpty()
             val filtered = parseLogcatLines(localLines, "Logcat")
-                .filter { it.tag.startsWith("OriginPods") || it.level == LogLevel.ERROR }
-            filtered to "应用进程 Logcat + 广播缓存"
+                .filter { entry ->
+                    entry.tag.startsWith("OriginPods") ||
+                        entry.tag == "AndroidRuntime" ||
+                        entry.message.contains("OriginPods", ignoreCase = true) ||
+                        entry.message.contains("com.originpods", ignoreCase = true)
+                }
+            filtered to "跨进程广播缓存 + 应用 Logcat (无 Root)"
         }
 
         synchronized(lock) {
             val merged = (localEvents + captured)
                 .distinctBy { "${it.timestamp}|${it.level}|${it.tag}|${it.message}" }
+                .sortedBy { it.timestamp }
                 .takeLast(MAX_ENTRIES)
             _entries.value = merged
             _lastCaptureSource.value = sourceLabel
@@ -150,7 +211,11 @@ object OriginLogStore {
         }
     }
 
-    fun buildExportText(context: Context, items: List<LogEntry>): String {
+    fun buildExportText(
+        context: Context,
+        items: List<LogEntry>,
+        deviceSummary: String? = null,
+    ): String {
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val sb = StringBuilder()
         sb.appendLine("=== OriginPods Diagnostic Logs ===")
@@ -159,7 +224,12 @@ object OriginLogStore {
         sb.appendLine("Device: ${Build.BRAND} ${Build.MODEL} (${Build.DEVICE})")
         sb.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         sb.appendLine("Source: ${_lastCaptureSource.value}")
+        sb.appendLine("VerboseProtocol: ${_verboseProtocolLogging.value}")
         sb.appendLine("Entries: ${items.size}")
+        if (!deviceSummary.isNullOrBlank()) {
+            sb.appendLine("=== Active Sessions ===")
+            sb.appendLine(deviceSummary.trimEnd())
+        }
         sb.appendLine("==================================")
         items.forEach { sb.appendLine(it.formatLine()) }
         return sb.toString()
@@ -171,6 +241,14 @@ object OriginLogStore {
             appCtx.registerReceiver(
                 object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context, intent: Intent) {
+                        val batch = intent.getStringArrayListExtra("batch_lines")
+                        if (!batch.isNullOrEmpty()) {
+                            val parsed = batch.mapNotNull { parsePersistedLine(it) }
+                            if (parsed.isNotEmpty()) {
+                                mergeBatchEntries(appCtx, parsed)
+                            }
+                            return
+                        }
                         val priority = intent.getIntExtra("priority", Log.INFO)
                         val tag = intent.getStringExtra("tag") ?: "OriginPods"
                         val message = intent.getStringExtra("message") ?: return
@@ -181,6 +259,28 @@ object OriginLogStore {
                 filter,
                 Context.RECEIVER_EXPORTED,
             )
+        }
+    }
+
+    private fun mergeBatchEntries(appCtx: Context, incoming: List<LogEntry>) {
+        synchronized(lock) {
+            val existingKeys = localEvents.mapTo(HashSet()) {
+                "${it.timestamp}|${it.level}|${it.tag}|${it.message}"
+            }
+            val added = incoming.filter { entry ->
+                existingKeys.add("${entry.timestamp}|${entry.level}|${entry.tag}|${entry.message}")
+            }
+            if (added.isEmpty()) return
+            localEvents.addAll(added)
+            localEvents.sortBy { it.timestamp }
+            while (localEvents.size > MAX_ENTRIES) {
+                localEvents.removeAt(0)
+            }
+            _entries.value = (_entries.value + added)
+                .distinctBy { "${it.timestamp}|${it.level}|${it.tag}|${it.message}" }
+                .sortedBy { it.timestamp }
+                .takeLast(MAX_ENTRIES)
+            persistBatchAsync(appCtx, added.map { it.formatLine() })
         }
     }
 
@@ -197,7 +297,7 @@ object OriginLogStore {
             timestamp = ts,
             level = level,
             tag = tag,
-            message = message,
+            message = message.replace('\r', ' ').replace('\n', '|').trim(),
             source = source,
         )
         synchronized(lock) {
@@ -219,6 +319,11 @@ object OriginLogStore {
     }
 
     private fun persistLineAsync(appCtx: Context, line: String) {
+        persistBatchAsync(appCtx, listOf(line))
+    }
+
+    private fun persistBatchAsync(appCtx: Context, lines: List<String>) {
+        if (lines.isEmpty()) return
         persistScope.launch {
             synchronized(fileLock) {
                 runCatching {
@@ -227,7 +332,7 @@ object OriginLogStore {
                         val tail = file.readLines(Charsets.UTF_8).takeLast(800)
                         file.writeText(tail.joinToString("\n") + "\n", Charsets.UTF_8)
                     }
-                    file.appendText(line + "\n", Charsets.UTF_8)
+                    file.appendText(lines.joinToString("\n") + "\n", Charsets.UTF_8)
                 }
             }
         }

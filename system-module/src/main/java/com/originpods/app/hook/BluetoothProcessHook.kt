@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.originpods.app.BuildConfig
 import com.originpods.app.runtime.ActiveDeviceSessionState
 import com.originpods.app.runtime.OriginDeviceSessionManager
 import com.originpods.integration.BatteryFeatureState
@@ -52,10 +53,15 @@ class BluetoothProcessHook(
             }.getOrNull()
 
             if (app == null) {
-                module.log(Log.WARN, TAG, "currentApplication is null in com.android.bluetooth")
+                HookLogBridge.log(module, Log.WARN, TAG, "currentApplication is null in com.android.bluetooth", "BT")
                 return@postDelayed
             }
             appContext = app
+            HookLogBridge.attach(app)
+            OriginDeviceSessionManager.verboseProtocolLogging = BuildConfig.DEBUG
+            OriginDeviceSessionManager.onLog = { p, tag, msg ->
+                HookLogBridge.log(module, p, tag, msg, "BT")
+            }
 
             OriginDeviceSessionManager.onSessionUpdated = { mac, state ->
                 broadcastState(app, mac, state)
@@ -66,7 +72,7 @@ class BluetoothProcessHook(
             scanConnectedA2dp(app)
             hookVivoBatteryHelperObserver()
             scheduleKeepalive(app)
-            module.log(Log.INFO, TAG, "BluetoothProcessHook initialized")
+            HookLogBridge.log(module, Log.INFO, TAG, "BluetoothProcessHook initialized", "BT")
         }, 1500L)
     }
 
@@ -288,7 +294,7 @@ class BluetoothProcessHook(
                             if (state == BluetoothProfile.STATE_CONNECTED) {
                                 if (isA2dp) connectedA2dp.add(address)
                                 if (isHfp) connectedHfp.add(address)
-                                module.log(Log.INFO, TAG, "BT connected (${intent.action}): ${device.name} ($address)")
+                                HookLogBridge.log(module, Log.INFO, TAG, "BT connected (${intent.action}): ${device.name} ($address)", "BT")
                                 OriginDeviceSessionManager.onDeviceConnected(device)
                             } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                                 if (isA2dp) connectedA2dp.remove(address)
@@ -320,6 +326,14 @@ class BluetoothProcessHook(
         context.registerReceiver(
             object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context, intent: Intent) {
+                    if (intent.getBooleanExtra("request_logs", false)) {
+                        HookLogBridge.replayToApp(ctx)
+                    }
+                    if (intent.hasExtra("verbose_log")) {
+                        val enabled = intent.getBooleanExtra("verbose_log", false)
+                        OriginDeviceSessionManager.verboseProtocolLogging = enabled
+                        HookLogBridge.log(module, Log.INFO, TAG, "verboseProtocolLogging=$enabled", "BT")
+                    }
                     if (intent.getBooleanExtra("request_state", false)) {
                         if (OriginDeviceSessionManager.activeDevices.value.isEmpty()) {
                             scanConnectedA2dp(ctx)
@@ -332,13 +346,13 @@ class BluetoothProcessHook(
                     val mac = intent.getStringExtra("mac") ?: return
                     intent.getStringExtra("noise_mode")?.let { modeName ->
                         val mode = runCatching { NoiseMode.valueOf(modeName) }.getOrNull() ?: return@let
-                        module.log(Log.INFO, TAG, "control request mac=$mac mode=$mode")
+                        HookLogBridge.log(module, Log.INFO, TAG, "control request mac=$mac mode=$mode", "BT")
                         OriginDeviceSessionManager.sendRequest(mac, ControlRequest.SetNoiseMode(mode))
                     }
                     if (intent.hasExtra("find_buds")) {
                         val ringing = intent.getBooleanExtra("find_buds", false)
                         ringingStates[mac] = ringing
-                        module.log(Log.INFO, TAG, "control request mac=$mac find_buds=$ringing")
+                        HookLogBridge.log(module, Log.INFO, TAG, "control request mac=$mac find_buds=$ringing", "BT")
                         OriginDeviceSessionManager.sendRequest(mac, ControlRequest.SetFindBuds(ringing))
                         reportPropertyChange(
                             mac,

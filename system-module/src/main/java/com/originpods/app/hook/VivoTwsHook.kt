@@ -496,6 +496,7 @@ class VivoTwsHook(
     }
 
     private fun registerStateReceiver(context: Context) {
+        HookLogBridge.attach(context)
         val filter = IntentFilter(OriginPodsXposedEntry.ACTION_STATE_CHANGED)
         runCatching {
             context.registerReceiver(
@@ -520,7 +521,7 @@ class VivoTwsHook(
                         if (next.left >= 0 || next.right >= 0 || next.box >= 0) {
                             pushBatteryToActivePresenter(mac, next)
                         }
-                        module.log(Log.INFO, TAG, "updated state in VivoTws mac=$mac L=${next.left} R=${next.right}")
+                        HookLogBridge.log(module, Log.INFO, TAG, "updated state in VivoTws mac=$mac L=${next.left} R=${next.right}", "VivoTws")
                     }
                 },
                 filter,
@@ -570,7 +571,7 @@ class VivoTwsHook(
                 yMethod.invoke(presenter, statusObj)
                 module.log(Log.INFO, TAG, "pushed battery to HomePresenter mac=$mac L=${state.left} R=${state.right} B=${state.box}")
             }.onFailure {
-                module.log(Log.WARN, TAG, "pushBatteryToActivePresenter failed", it)
+                HookLogBridge.log(module, Log.WARN, TAG, "pushBatteryToActivePresenter failed", "VivoTws", it)
             }
         }
     }

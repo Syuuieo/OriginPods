@@ -40,8 +40,16 @@ object OriginDeviceSessionManager {
     private val _activeDevices = MutableStateFlow<Map<String, ActiveDeviceSessionState>>(emptyMap())
     val activeDevices: StateFlow<Map<String, ActiveDeviceSessionState>> = _activeDevices.asStateFlow()
 
+    @Volatile
+    var verboseProtocolLogging: Boolean = false
     var disabledAdapterIds: Set<String> = emptySet()
     var onSessionUpdated: ((String, ActiveDeviceSessionState) -> Unit)? = null
+    var onLog: ((Int, String, String) -> Unit)? = null
+
+    private fun log(priority: Int, message: String) {
+        Log.println(priority, TAG, message)
+        onLog?.invoke(priority, TAG, message)
+    }
 
     @SuppressLint("MissingPermission")
     fun onDeviceConnected(device: BluetoothDevice) {
@@ -61,7 +69,7 @@ object OriginDeviceSessionManager {
             deviceClass = btClass?.deviceClass,
         )
         val adapter = EarbudAdapterRegistry.resolve(identity, disabledAdapterIds) ?: return
-        Log.i(TAG, "matched ${identity.deviceName} ($address) -> ${adapter.id}")
+        log(Log.INFO, "matched ${identity.deviceName} ($address) -> ${adapter.id}")
         knownDevices[address] = device
 
         val existingState = _activeDevices.value[address]
@@ -70,16 +78,19 @@ object OriginDeviceSessionManager {
         _activeDevices.value = _activeDevices.value + (address to initialState)
 
         val session = adapter.createProtocolSession() ?: return
-        val endpoint = adapter.transports.firstOrNull {
+        val endpoints = adapter.transports.filter {
             it is RfcommEndpointSpec || it is L2capEndpointSpec
-        } ?: return
+        }
+        if (endpoints.isEmpty()) return
 
         val transport = RfcommTransport(
             device = device,
-            endpoint = endpoint,
+            endpoints = endpoints,
             session = session,
             onEvents = { events -> handleEvents(address, events) },
             onClosed = { scheduleReconnectIfActive(address) },
+            verboseLogging = { verboseProtocolLogging },
+            onLog = { p, tag, msg -> onLog?.invoke(p, tag, msg) },
         )
         sessions[address] = transport
         transport.start()
@@ -90,13 +101,13 @@ object OriginDeviceSessionManager {
         val device = knownDevices[address] ?: return
         val attempt = reconnectAttempts[address] ?: 0
         if (attempt >= MAX_RECONNECT_ATTEMPTS) {
-            Log.w(TAG, "RFCOMM reconnect exhausted ($attempt attempts) for $address")
+            log(Log.WARN, "RFCOMM reconnect exhausted ($attempt attempts) for $address")
             return
         }
         if (pendingReconnects.containsKey(address)) return
         reconnectAttempts[address] = attempt + 1
         val delayMs = RECONNECT_DELAYS_MS[attempt.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
-        Log.i(TAG, "scheduling RFCOMM reconnect #${attempt + 1} for $address in ${delayMs}ms")
+        log(Log.INFO, "scheduling RFCOMM reconnect #${attempt + 1} for $address in ${delayMs}ms")
         val task = Runnable {
             pendingReconnects.remove(address)
             if (_activeDevices.value.containsKey(address)) {
@@ -120,7 +131,7 @@ object OriginDeviceSessionManager {
         val transport = sessions[address]
         if (transport != null && transport.send(request)) return
         val device = transport?.device ?: return
-        Log.i(TAG, "restarting RFCOMM transport before sending $request to $address")
+        log(Log.INFO, "restarting RFCOMM transport before sending $request to $address")
         transport.stop()
         sessions.remove(address)
         onDeviceConnected(device)
@@ -164,6 +175,9 @@ object OriginDeviceSessionManager {
                 }
                 is ProtocolEvent.UnknownFrame -> Unit
             }
+        }
+        if (verboseProtocolLogging && events.isNotEmpty()) {
+            log(Log.DEBUG, "events($address): ${events.joinToString { it.javaClass.simpleName }}")
         }
         _activeDevices.value = _activeDevices.value + (address to updated)
         onSessionUpdated?.invoke(address, updated)

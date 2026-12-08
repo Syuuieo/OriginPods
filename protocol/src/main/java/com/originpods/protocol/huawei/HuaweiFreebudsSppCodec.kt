@@ -26,11 +26,19 @@ package com.originpods.protocol.huawei
  * Reference: melianmiko/OpenFreebuds (GPL-3.0), `driver/huawei` package.
  */
 object HuaweiFreebudsSppCodec {
+    const val CMD_DEVICE_INFO = 0x0107
     const val CMD_BATTERY_READ = 0x0108
     const val CMD_BATTERY_NOTIFY = 0x0127
-    const val CMD_NOISE_STATE = 0x2B2A
-    const val CMD_NOISE_WRITE = 0x2B04
     const val CMD_NOISE_CHANGE_NOTIFY = 0x2B03
+    const val CMD_NOISE_WRITE = 0x2B04
+    const val CMD_AUTO_PAUSE_WRITE = 0x2B10
+    const val CMD_AUTO_PAUSE_READ = 0x2B11
+    const val CMD_NOISE_STATE = 0x2B2A
+    const val CMD_DUAL_CONNECT_WRITE = 0x2B2E
+    const val CMD_DUAL_CONNECT_READ = 0x2B2F
+    const val CMD_EQ_WRITE = 0x2B49
+    const val CMD_EQ_READ = 0x2B4A
+    const val CMD_LOW_LATENCY = 0x2B6C
 
     enum class NoiseMode(val wire: Int) {
         OFF(0x00),
@@ -82,6 +90,43 @@ object HuaweiFreebudsSppCodec {
         CMD_NOISE_STATE,
         listOf(1 to byteArrayOf(), 2 to byteArrayOf()),
     )
+
+    val queryDeviceInfo: ByteArray = packet(
+        CMD_DEVICE_INFO,
+        listOf(3 to byteArrayOf(), 7 to byteArrayOf(), 10 to byteArrayOf(), 15 to byteArrayOf()),
+    )
+
+    val queryAutoPause: ByteArray = packet(
+        CMD_AUTO_PAUSE_READ,
+        listOf(1 to byteArrayOf()),
+    )
+
+    val queryLowLatency: ByteArray = packet(
+        CMD_LOW_LATENCY,
+        listOf(2 to byteArrayOf()),
+    )
+
+    val queryDualConnect: ByteArray = packet(
+        CMD_DUAL_CONNECT_READ,
+        listOf(1 to byteArrayOf()),
+    )
+
+    val queryEq: ByteArray = packet(
+        CMD_EQ_READ,
+        listOf(1 to byteArrayOf(), 2 to byteArrayOf(), 3 to byteArrayOf()),
+    )
+
+    fun setAutoPauseCommand(enabled: Boolean): ByteArray =
+        packet(CMD_AUTO_PAUSE_WRITE, listOf(1 to byteArrayOf(if (enabled) 1 else 0)))
+
+    fun setLowLatencyCommand(enabled: Boolean): ByteArray =
+        packet(CMD_LOW_LATENCY, listOf(1 to byteArrayOf(if (enabled) 1 else 0)))
+
+    fun setDualConnectCommand(enabled: Boolean): ByteArray =
+        packet(CMD_DUAL_CONNECT_WRITE, listOf(1 to byteArrayOf(if (enabled) 1 else 0)))
+
+    fun setEqPresetCommand(presetId: Int): ByteArray =
+        packet(CMD_EQ_WRITE, listOf(1 to byteArrayOf(presetId.toByte())))
 
     /**
      * Builds a `2B 04` noise-mode command. The second byte is `00` for OFF and `FF` (level
@@ -198,6 +243,44 @@ object HuaweiFreebudsSppCodec {
         val mode = NoiseMode.entries.firstOrNull { it.wire == data[1].unsigned() } ?: return null
         val level = data[0].unsigned().takeIf { mode != NoiseMode.OFF }
         return NoiseState(mode, level)
+    }
+
+    fun isNoiseChangeNotify(bytes: ByteArray): Boolean {
+        val frame = parseFrame(bytes) ?: return false
+        if (frame.command != CMD_NOISE_CHANGE_NOTIFY) return false
+        val data = frame.params[1] ?: return false
+        return data.size == 1 && data[0].unsigned() in 0..2
+    }
+
+    fun parseSoftwareVersion(bytes: ByteArray): String? {
+        val frame = parseFrame(bytes) ?: return null
+        if (frame.command != CMD_DEVICE_INFO) return null
+        val raw = frame.params[7] ?: return null
+        return raw.toString(Charsets.UTF_8).trimEnd('\u0000').trim().ifEmpty { null }
+    }
+
+    fun parseAutoPause(bytes: ByteArray): Boolean? {
+        val frame = parseFrame(bytes) ?: return null
+        if (frame.command != CMD_AUTO_PAUSE_READ && frame.command != CMD_AUTO_PAUSE_WRITE) return null
+        return frame.params[1]?.singleOrNull()?.let { it.unsigned() == 1 }
+    }
+
+    fun parseLowLatency(bytes: ByteArray): Boolean? {
+        val frame = parseFrame(bytes) ?: return null
+        if (frame.command != CMD_LOW_LATENCY) return null
+        return frame.params[2]?.singleOrNull()?.let { it.unsigned() == 1 }
+    }
+
+    fun parseDualConnect(bytes: ByteArray): Boolean? {
+        val frame = parseFrame(bytes) ?: return null
+        if (frame.command != CMD_DUAL_CONNECT_READ && frame.command != CMD_DUAL_CONNECT_WRITE) return null
+        return frame.params[1]?.singleOrNull()?.let { it.unsigned() == 1 }
+    }
+
+    fun parseEqPreset(bytes: ByteArray): Int? {
+        val frame = parseFrame(bytes) ?: return null
+        if (frame.command != CMD_EQ_READ) return null
+        return frame.params[2]?.singleOrNull()?.toInt()
     }
 
     /**

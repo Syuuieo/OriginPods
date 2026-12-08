@@ -26,6 +26,13 @@ class HonorEarbudAdapter : StandardEarbudAdapter() {
     override fun matches(identity: EarbudIdentity): Boolean {
         if (!super.matches(identity)) return false
         val name = normalizeDeviceName(identity.deviceName.orEmpty())
+        if (name.contains("honorearbuds2") ||
+            name.contains("honorearbudss2") ||
+            name.contains("荣耀earbuds2") ||
+            name.contains("荣耀earbudss2")
+        ) {
+            return false
+        }
         return name.contains("honorearbuds") || name.contains("荣耀亲选耳机") || name.contains("荣耀earbuds") || name.contains("x5spro")
     }
 

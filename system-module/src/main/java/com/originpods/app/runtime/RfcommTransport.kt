@@ -30,13 +30,15 @@ import java.util.concurrent.LinkedBlockingQueue
  */
 class RfcommTransport(
     val device: BluetoothDevice,
-    private val endpoint: EarbudTransportSpec,
+    private val endpoints: List<EarbudTransportSpec>,
     private val session: ProtocolSession,
     private val onEvents: (List<ProtocolEvent>) -> Unit,
     private val onClosed: (() -> Unit)? = null,
+    private val verboseLogging: () -> Boolean = { false },
+    private val onLog: ((Int, String, String) -> Unit)? = null,
 ) {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
-        Log.w(TAG, "RFCOMM coroutine error for ${device.address}: ${throwable.message}")
+        log(Log.WARN, "RFCOMM coroutine error for ${device.address}: ${throwable.message}")
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val writeQueue = LinkedBlockingQueue<ByteArray>()
@@ -54,21 +56,41 @@ class RfcommTransport(
         ioJob = scope.launch {
             var writer: Job? = null
             try {
-                val rfcomm = when (endpoint) {
-                    is RfcommEndpointSpec.ServiceUuid -> {
-                        val uuid = UUID.fromString(endpoint.uuid)
-                        device.createRfcommSocketToServiceRecord(uuid)
+                var connectedSocket: BluetoothSocket? = null
+                var connectedEndpoint: EarbudTransportSpec? = null
+                var lastError: Throwable? = null
+                for (ep in endpoints) {
+                    var rawCandidate: BluetoothSocket? = null
+                    val candidate = try {
+                        rawCandidate = when (ep) {
+                            is RfcommEndpointSpec.ServiceUuid -> {
+                                val uuid = UUID.fromString(ep.uuid)
+                                device.createRfcommSocketToServiceRecord(uuid)
+                            }
+                            is RfcommEndpointSpec.Channel -> {
+                                val methodName = if (ep.secure) "createRfcommSocket" else "createInsecureRfcommSocket"
+                                device.javaClass.getMethod(methodName, Int::class.javaPrimitiveType)
+                                    .invoke(device, ep.number) as BluetoothSocket
+                            }
+                            is L2capEndpointSpec -> createL2capSocket(device, ep)
+                        }
+                        rawCandidate.connect()
+                        rawCandidate
+                    } catch (e: Throwable) {
+                        runCatching { rawCandidate?.close() }
+                        lastError = e
+                        log(Log.DEBUG, "endpoint ${ep.id} failed for ${device.address}: ${e.message}")
+                        null
                     }
-                    is RfcommEndpointSpec.Channel -> {
-                        val methodName = if (endpoint.secure) "createRfcommSocket" else "createInsecureRfcommSocket"
-                        device.javaClass.getMethod(methodName, Int::class.javaPrimitiveType)
-                            .invoke(device, endpoint.number) as BluetoothSocket
+                    if (candidate != null) {
+                        connectedSocket = candidate
+                        connectedEndpoint = ep
+                        break
                     }
-                    is L2capEndpointSpec -> createL2capSocket(device, endpoint)
                 }
+                val rfcomm = connectedSocket ?: throw (lastError ?: IOException("No reachable RFCOMM/L2CAP endpoint"))
                 socket = rfcomm
-                rfcomm.connect()
-                Log.i(TAG, "RFCOMM connected to ${device.address} (${endpoint.id})")
+                log(Log.INFO, "RFCOMM connected to ${device.address} (${connectedEndpoint?.id})")
 
                 val output = rfcomm.outputStream
                 val input = rfcomm.inputStream
@@ -79,11 +101,14 @@ class RfcommTransport(
                     try {
                         while (isActive) {
                             val packet = writeQueue.take()
+                            if (verboseLogging()) {
+                                log(Log.DEBUG, "TX [${packet.size}] ${packet.toCompactHex()}")
+                            }
                             output.write(packet)
                             output.flush()
                         }
                     } catch (e: Throwable) {
-                        Log.w(TAG, "RFCOMM writer stopped for ${device.address}: ${e.message}")
+                        log(Log.WARN, "RFCOMM writer stopped for ${device.address}: ${e.message}")
                         closeSocket()
                     }
                 }
@@ -93,6 +118,9 @@ class RfcommTransport(
                     val read = input.read(buffer)
                     if (read <= 0) break
                     val chunk = buffer.copyOfRange(0, read)
+                    if (verboseLogging()) {
+                        log(Log.DEBUG, "RX [${chunk.size}] ${chunk.toCompactHex()}")
+                    }
                     val events = session.offer(chunk)
                     if (events.isNotEmpty()) {
                         events.forEach { event ->
@@ -102,9 +130,9 @@ class RfcommTransport(
                     }
                 }
             } catch (e: IOException) {
-                Log.w(TAG, "RFCOMM closed for ${device.address}: ${e.message}")
+                log(Log.WARN, "RFCOMM closed for ${device.address}: ${e.message}")
             } catch (e: Throwable) {
-                Log.w(TAG, "RFCOMM unexpected error for ${device.address}: ${e.message}")
+                log(Log.WARN, "RFCOMM unexpected error for ${device.address}: ${e.message}")
             } finally {
                 writer?.cancel()
                 closeSocket()
@@ -215,6 +243,16 @@ class RfcommTransport(
             }
         }
         throw NoSuchMethodException("No supported BluetoothSocket L2CAP constructor")
+    }
+
+    private fun log(priority: Int, message: String) {
+        Log.println(priority, TAG, message)
+        onLog?.invoke(priority, TAG, message)
+    }
+
+    private fun ByteArray.toCompactHex(limit: Int = 64): String {
+        val shown = take(limit).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        return if (size > limit) "$shown ... (+${size - limit}B)" else shown
     }
 
     private fun closeSocket() {

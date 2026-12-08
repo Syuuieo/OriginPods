@@ -266,7 +266,10 @@ private fun OriginPodsApp(
             return
         }
         SecondaryPage.LOGS -> {
-            LogViewerScreen(onBack = { secondaryPage = null })
+            LogViewerScreen(
+                remoteStates = remoteStates,
+                onBack = { secondaryPage = null },
+            )
             return
         }
         SecondaryPage.ABOUT -> {
@@ -334,6 +337,7 @@ private fun OriginPodsApp(
             )
         } else {
             SettingsContent(
+                remoteStates = remoteStates,
                 onRefresh = onRefreshRequested,
                 onOpenSupportedDevices = { secondaryPage = SecondaryPage.SUPPORTED_DEVICES },
                 onOpenLogs = { secondaryPage = SecondaryPage.LOGS },
@@ -662,6 +666,7 @@ private sealed interface UpdateState {
 
 @Composable
 private fun SettingsContent(
+    remoteStates: Map<String, RemoteTelemetryUi>,
     onRefresh: () -> Unit,
     onOpenSupportedDevices: () -> Unit,
     onOpenLogs: () -> Unit,
@@ -693,7 +698,8 @@ private fun SettingsContent(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         val allEntries = OriginLogStore.entries.value
-        val text = OriginLogStore.buildExportText(context, allEntries)
+        val summary = buildActiveSessionSummary(remoteStates, OriginDeviceSessionManager.activeDevices.value)
+        val text = OriginLogStore.buildExportText(context, allEntries, summary)
         val ok = runCatching {
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 out.write(text.toByteArray(Charsets.UTF_8))
@@ -1507,8 +1513,25 @@ private fun AboutScreen(
     }
 }
 
+private fun buildActiveSessionSummary(
+    remoteStates: Map<String, RemoteTelemetryUi>,
+    activeDevices: Map<String, com.originpods.app.runtime.ActiveDeviceSessionState>,
+): String {
+    val lines = mutableListOf<String>()
+    remoteStates.forEach { (mac, r) ->
+        lines += "[BT Hook] ${r.name} ($mac) L=${r.left} R=${r.right} B=${r.box} mode=${r.noiseMode} fw=${r.firmware ?: "-"}"
+    }
+    activeDevices.forEach { (mac, s) ->
+        val battery = s.snapshot.get<BatteryFeatureState>()?.battery
+        val mode = s.snapshot.get<NoiseModeFeatureState>()?.mode
+        lines += "[Local] ${s.identity.deviceName ?: mac} ($mac) adapter=${s.adapter.id} handshake=${s.handshakeAccepted} L=${battery?.left?.percent} R=${battery?.right?.percent} B=${battery?.case?.percent} mode=$mode"
+    }
+    return lines.joinToString("\n")
+}
+
 @Composable
 private fun LogViewerScreen(
+    remoteStates: Map<String, RemoteTelemetryUi>,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -1522,6 +1545,8 @@ private fun LogViewerScreen(
 
     val entries by OriginLogStore.entries.collectAsState()
     val captureSource by OriginLogStore.lastCaptureSource.collectAsState()
+    val verboseProtocol by OriginLogStore.verboseProtocolLogging.collectAsState()
+    val localActiveDevices by OriginDeviceSessionManager.activeDevices.collectAsState()
 
     var query by rememberSaveable { mutableStateOf("") }
     var errorsOnly by rememberSaveable { mutableStateOf(false) }
@@ -1543,7 +1568,8 @@ private fun LogViewerScreen(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val text = OriginLogStore.buildExportText(context, filtered.asReversed())
+        val summary = buildActiveSessionSummary(remoteStates, localActiveDevices)
+        val text = OriginLogStore.buildExportText(context, filtered.asReversed(), summary)
         val ok = runCatching {
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 out.write(text.toByteArray(Charsets.UTF_8))
@@ -1623,6 +1649,7 @@ private fun LogViewerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1634,11 +1661,26 @@ private fun LogViewerScreen(
                     onClick = { errorsOnly = !errorsOnly },
                 )
                 ActionChip(
+                    text = if (verboseProtocol) "协议帧: 开" else "协议帧: 关",
+                    active = verboseProtocol,
+                    colors = colors,
+                    onClick = {
+                        val next = !verboseProtocol
+                        OriginLogStore.setVerboseProtocolLogging(context, next)
+                        Toast.makeText(
+                            context,
+                            if (next) "已开启详细协议帧日志 (TX/RX)" else "已关闭详细协议帧日志",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                )
+                ActionChip(
                     text = "复制日志",
                     active = false,
                     colors = colors,
                     onClick = {
-                        val text = OriginLogStore.buildExportText(context, filtered.asReversed())
+                        val summary = buildActiveSessionSummary(remoteStates, localActiveDevices)
+                        val text = OriginLogStore.buildExportText(context, filtered.asReversed(), summary)
                         clipboard.setText(AnnotatedString(text))
                         Toast.makeText(context, "已复制 ${filtered.size} 条日志", Toast.LENGTH_SHORT).show()
                     },

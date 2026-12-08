@@ -40,7 +40,7 @@ OriginPods 是面向 **vivo OriginOS（支持 OriginOS 6 / OriginOS 7）** 的�
 | OPPO Enco Free4 | 实机验证（OriginOS 6 / OriginOS 7） | 左耳、右耳、充电盒 | 降噪（含多档深度）、自适应、通透、关闭、查找响铃、固件/功能开关 |
 | OPPO / OnePlus / realme 全系 | 目录匹配 + `0x8103` Product ID | 左耳、右耳、充电盒 | 降噪、自适应/通透、关闭（按型号协议位动态映射） |
 | 小米 / Redmi Buds 系列 | RCSP (`FE DC BA ... EF`) / RFCOMM | 左耳、右耳、充电盒 | 降噪、通透、关闭（参考 `MiBudsClient`） |
-| 华为 FreeBuds / 荣耀 Earbuds | SPP 私有协议 | 左耳、右耳、充电盒 | 降噪、通透、关闭（部分型号支持） |
+| 华为 FreeBuds / FreeClip / 荣耀 Earbuds | `5A` SPP 私有协议 (Ch1/Ch16) / 荣耀 SPP | 左耳、右耳、充电盒 | 降噪（含多档深度/动态）、通透、关闭、自动暂停、低延迟、双连接、EQ（参考 `OpenFreebuds`） |
 | Sony (WF / WH / LinkBuds) | Sony V1/V2 RFCOMM | 左耳、右耳、充电盒 | 降噪、环境声、关闭 |
 | 三星 / Bose / 漫步者 / 水月雨 / 原道 / StarRing / QCY / 弱水时砂 / Technics | 各品牌 SPP / RFCOMM 私有协议 | 左耳、右耳、充电盒 | 降噪、通透、抗风噪、关闭（依具体型号能力） |
 
@@ -80,6 +80,7 @@ OriginPods 是面向 **vivo OriginOS（支持 OriginOS 6 / OriginOS 7）** 的�
 
 - **[HyperEars](https://github.com/silverpoetry/HyperEars)**：OriginPods 的整体模块架构、协议/适配器分层设计、蓝牙单会话桥接思路及多品牌协议实现均参考自 HyperEars，在此致以诚挚感谢！
 - **[OppoPods](https://github.com/Leaf-lsgtky/OppoPods)**：参考 OPPO / 一加 / realme 设备白名单目录与协议字段解析，实现全系适配。
+- **[OpenFreebuds](https://github.com/melianmiko/OpenFreebuds)**：参考华为 FreeBuds / FreeClip 与荣耀耳机 `5A` SPP 协议扩展、多通道回退及功能开关/EQ 实现。
 - **[MiBudsClient](https://github.com/CesurPolat/MiBudsClient)**：参考小米 / Redmi Buds RCSP 电量与降噪控制协议实现。
 - **[OppoPodsManager](https://github.com/Zhaoyi-ya/OppoPodsManager)**：开源致谢清单结构参考。
 - **[COUI-Kit](https://github.com/ItosEO/COUI-Kit)**：为模块提供 ColorOS 风格 Compose UI 组件库。
