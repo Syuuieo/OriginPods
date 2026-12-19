@@ -40,6 +40,11 @@ object HuaweiFreebudsSppCodec {
     const val CMD_EQ_READ = 0x2B4A
     const val CMD_LOW_LATENCY = 0x2B6C
 
+    /** Transparency / awareness level bytes (`2B 2A` / `2B 04`). Level 4 is FreeBuds Pro 5 adaptive awareness. */
+    const val AWARENESS_LEVEL_VOICE_BOOST = 1
+    const val AWARENESS_LEVEL_NORMAL = 2
+    const val AWARENESS_LEVEL_ADAPTIVE = 4
+
     enum class NoiseMode(val wire: Int) {
         OFF(0x00),
         ANC(0x01),

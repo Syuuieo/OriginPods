@@ -129,6 +129,11 @@ object ControlAppCatalog {
         displayName = "LightYear",
     )
 
+    val sennheiserSmartControl = ControlAppSpec(
+        packageName = "com.sonova.chb.control",
+        displayName = "Sennheiser Smart Control",
+    )
+
     val all: List<ControlAppSpec> = listOf(
         heyMelody,
         oplusWirelessEarphones,
@@ -155,5 +160,6 @@ object ControlAppCatalog {
         boseConnect,
         yuanDao,
         lightYear,
+        sennheiserSmartControl,
     )
 }

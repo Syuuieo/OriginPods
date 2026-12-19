@@ -33,6 +33,10 @@ object EarbudAdapterRegistry {
         ::QcyEarbudAdapter,
         ::RoseEarbudAdapter,
         ::TechnicsEarbudAdapter,
+        ::SennheiserMomentum4Adapter,
+        ::SennheiserAccentumTwsAdapter,
+        ::SennheiserAccentumAdapter,
+        ::SennheiserEarbudAdapter,
         ::StandardEarbudAdapter,
     )
 

@@ -334,6 +334,11 @@ class BluetoothProcessHook(
                         OriginDeviceSessionManager.verboseProtocolLogging = enabled
                         HookLogBridge.log(module, Log.INFO, TAG, "verboseProtocolLogging=$enabled", "BT")
                     }
+                    if (intent.hasExtra("retain_case_battery")) {
+                        val retain = intent.getBooleanExtra("retain_case_battery", false)
+                        OriginDeviceSessionManager.retainCaseBattery = retain
+                        HookLogBridge.log(module, Log.INFO, TAG, "retainCaseBattery=$retain", "BT")
+                    }
                     if (intent.getBooleanExtra("request_state", false)) {
                         if (OriginDeviceSessionManager.activeDevices.value.isEmpty()) {
                             scanConnectedA2dp(ctx)
@@ -422,6 +427,7 @@ class BluetoothProcessHook(
                 putExtra("left", battery.left.percent ?: -1)
                 putExtra("right", battery.right.percent ?: -1)
                 putExtra("box", battery.case.percent ?: -1)
+                putExtra("box_cached", state.caseBatteryCached)
                 var cs = 0
                 if (battery.left.charging) cs = cs or 1
                 if (battery.right.charging) cs = cs or 2

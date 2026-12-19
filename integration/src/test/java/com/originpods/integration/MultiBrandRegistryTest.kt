@@ -2,7 +2,9 @@ package com.originpods.integration
 
 import com.originpods.protocol.huawei.HuaweiFreebudsSppCodec
 import com.originpods.protocol.oppo.OppoWireCodec
+import com.originpods.protocol.sennheiser.SennheiserGaiaWireCodec
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,6 +14,7 @@ class MultiBrandRegistryTest {
     fun resolvesAllUpstreamBrands() {
         val cases = listOf(
             "HUAWEI FreeBuds Pro 3" to HuaweiEarbudAdapter.ID,
+            "HUAWEI FreeBuds 7" to HuaweiEarbudAdapter.ID,
             "HUAWEI FreeBuds 5i" to HuaweiCh16EarbudAdapter.ID,
             "HUAWEI FreeBuds Pro 5" to HuaweiEarbudAdapter.ID,
             "HUAWEI FreeClip 2" to HuaweiEarbudAdapter.ID,
@@ -33,6 +36,9 @@ class MultiBrandRegistryTest {
             "QCY MeloBuds ANC" to QcyEarbudAdapter.ID,
             "Earfree i5" to RoseEarbudAdapter.ID,
             "EAH-AZ80" to TechnicsEarbudAdapter.ID,
+            "MOMENTUM 4 Wireless" to SennheiserMomentum4Adapter.ID,
+            "ACCENTUM Wireless" to SennheiserAccentumAdapter.ID,
+            "ACCENTUM True Wireless" to SennheiserAccentumTwsAdapter.ID,
             "Redmi Buds 5 Pro" to XiaomiEarbudAdapter.ID,
         )
         for ((name, expectedId) in cases) {
@@ -74,5 +80,48 @@ class MultiBrandRegistryTest {
         assertTrue(session.encode(ControlRequest.SetFeatureToggle(OppoWireCodec.FEATURE_IN_EAR, true)).isNotEmpty())
         assertTrue(session.encode(ControlRequest.SetFeatureToggle(OppoWireCodec.FEATURE_DUAL_CONN, true)).isNotEmpty())
         assertTrue(session.encode(ControlRequest.SetEqPreset(1)).isNotEmpty())
+    }
+
+    @Test
+    fun sennheiserSkipsBleNamesAndProjectsMomentum4State() {
+        val bleResolved = EarbudAdapterRegistry.resolve(
+            EarbudIdentity(address = "11:22:33:44:55:66", deviceName = "LE_MOMENTUM 4"),
+        )
+        assertNotEquals(SennheiserMomentum4Adapter.ID, bleResolved?.id)
+
+        val session = SennheiserMomentum4Adapter().createProtocolSession()
+        val apiResp = SennheiserGaiaWireCodec.encode(
+            vendorId = SennheiserGaiaWireCodec.VENDOR_QUALCOMM,
+            commandId = 0x0100,
+            payload = byteArrayOf(3, 0),
+        )
+        val hsEvents = session.offer(apiResp)
+        assertTrue(hsEvents.contains(ProtocolEvent.HandshakeAccepted))
+        assertTrue(session.followUpCommands(ProtocolEvent.HandshakeAccepted).isNotEmpty())
+
+        val batResp = SennheiserGaiaWireCodec.encode(
+            vendorId = SennheiserGaiaWireCodec.VENDOR_SENNHEISER,
+            commandId = 0x0703,
+            payload = byteArrayOf(82),
+        )
+        val batState = session.offer(batResp)
+            .filterIsInstance<ProtocolEvent.FeatureStateChanged>()
+            .mapNotNull { it.state as? BatteryFeatureState }
+            .single()
+        assertEquals(82, batState.battery.overall.percent)
+
+        session.offer(SennheiserGaiaWireCodec.encode(SennheiserGaiaWireCodec.VENDOR_SENNHEISER, 0x1B05, byteArrayOf(1)))
+        session.offer(SennheiserGaiaWireCodec.encode(SennheiserGaiaWireCodec.VENDOR_SENNHEISER, 0x1905, byteArrayOf(0)))
+        val windMode = session.offer(
+            SennheiserGaiaWireCodec.encode(
+                SennheiserGaiaWireCodec.VENDOR_SENNHEISER,
+                0x1B01,
+                byteArrayOf(1, 2, 2, 0, 3, 1),
+            ),
+        )
+            .filterIsInstance<ProtocolEvent.FeatureStateChanged>()
+            .mapNotNull { it.state as? NoiseModeFeatureState }
+            .single()
+        assertEquals(NoiseMode.WIND, windMode.mode)
     }
 }

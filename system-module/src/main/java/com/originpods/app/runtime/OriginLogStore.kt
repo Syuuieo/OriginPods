@@ -68,6 +68,7 @@ object OriginLogStore {
     private const val LOG_FILE_NAME = "originpods-events.log"
     private const val PREFS_NAME = "originpods_log_prefs"
     private const val KEY_VERBOSE_PROTOCOL = "verbose_protocol_logging"
+    private const val KEY_RETAIN_CASE_BATTERY = "retain_case_battery"
     private val LOGCAT_LINE_REGEX = Regex(
         """^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})\s+([VDIWEFA])/([^\s(]+)\s*\(\s*\d+\):\s*(.*)$""",
     )
@@ -86,6 +87,9 @@ object OriginLogStore {
     private val _verboseProtocolLogging = MutableStateFlow(BuildConfig.DEBUG)
     val verboseProtocolLogging: StateFlow<Boolean> = _verboseProtocolLogging.asStateFlow()
 
+    private val _retainCaseBattery = MutableStateFlow(false)
+    val retainCaseBattery: StateFlow<Boolean> = _retainCaseBattery.asStateFlow()
+
     @Volatile
     private var initialized = false
 
@@ -97,14 +101,18 @@ object OriginLogStore {
             val appCtx = context.applicationContext
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val verbose = prefs.getBoolean(KEY_VERBOSE_PROTOCOL, BuildConfig.DEBUG)
+            val retainCase = prefs.getBoolean(KEY_RETAIN_CASE_BATTERY, false)
             _verboseProtocolLogging.value = verbose
+            _retainCaseBattery.value = retainCase
             OriginDeviceSessionManager.verboseProtocolLogging = verbose
+            OriginDeviceSessionManager.retainCaseBattery = retainCase
 
             loadPersistedEvents(appCtx)
             registerLogReceiver(appCtx)
             appCtx.sendBroadcast(
                 Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
                     putExtra("verbose_log", verbose)
+                    putExtra("retain_case_battery", retainCase)
                 },
             )
             appendInternal(
@@ -135,6 +143,28 @@ object OriginLogStore {
             LogLevel.INFO,
             "OriginPods.UI",
             "Verbose protocol frame logging set to $enabled",
+            "App",
+        )
+    }
+
+    fun setRetainCaseBattery(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_RETAIN_CASE_BATTERY, enabled)
+            .apply()
+        _retainCaseBattery.value = enabled
+        OriginDeviceSessionManager.retainCaseBattery = enabled
+        appCtx.sendBroadcast(
+            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
+                putExtra("retain_case_battery", enabled)
+            },
+        )
+        appendInternal(
+            appCtx,
+            LogLevel.INFO,
+            "OriginPods.UI",
+            "Retain case battery set to $enabled",
             "App",
         )
     }

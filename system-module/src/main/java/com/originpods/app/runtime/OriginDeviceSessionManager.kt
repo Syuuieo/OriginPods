@@ -5,6 +5,8 @@ import android.bluetooth.BluetoothDevice
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.originpods.integration.BatteryFeatureState
+import com.originpods.integration.BatteryReading
 import com.originpods.integration.ControlRequest
 import com.originpods.integration.DeviceFeatureSnapshot
 import com.originpods.integration.EarbudAdapter
@@ -25,6 +27,7 @@ data class ActiveDeviceSessionState(
     val snapshot: DeviceFeatureSnapshot = DeviceFeatureSnapshot(),
     val supportedNoiseModes: Set<NoiseMode> = emptySet(),
     val handshakeAccepted: Boolean = false,
+    val caseBatteryCached: Boolean = false,
 )
 
 object OriginDeviceSessionManager {
@@ -37,9 +40,12 @@ object OriginDeviceSessionManager {
     private val knownDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val reconnectAttempts = ConcurrentHashMap<String, Int>()
     private val pendingReconnects = ConcurrentHashMap<String, Runnable>()
+    private val cachedCaseBattery = ConcurrentHashMap<String, BatteryReading>()
     private val _activeDevices = MutableStateFlow<Map<String, ActiveDeviceSessionState>>(emptyMap())
     val activeDevices: StateFlow<Map<String, ActiveDeviceSessionState>> = _activeDevices.asStateFlow()
 
+    @Volatile
+    var retainCaseBattery: Boolean = false
     @Volatile
     var verboseProtocolLogging: Boolean = false
     var disabledAdapterIds: Set<String> = emptySet()
@@ -123,6 +129,7 @@ object OriginDeviceSessionManager {
         pendingReconnects.remove(address)?.let { mainHandler.removeCallbacks(it) }
         reconnectAttempts.remove(address)
         knownDevices.remove(address)
+        cachedCaseBattery.remove(address)
         sessions.remove(address)?.stop()
         _activeDevices.value = _activeDevices.value - address
     }
@@ -171,7 +178,33 @@ object OriginDeviceSessionManager {
                 }
                 is ProtocolEvent.FeatureStateChanged -> {
                     reconnectAttempts.remove(address)
-                    updated = updated.copy(snapshot = updated.snapshot.update(event.state))
+                    val featureState = event.state
+                    if (featureState is BatteryFeatureState) {
+                        val battery = featureState.battery
+                        if (battery.case.percent != null) {
+                            cachedCaseBattery[address] = battery.case
+                            updated = updated.copy(
+                                snapshot = updated.snapshot.update(featureState),
+                                caseBatteryCached = false,
+                            )
+                        } else {
+                            val cached = if (retainCaseBattery) cachedCaseBattery[address] else null
+                            if (cached != null) {
+                                val substituted = battery.copy(case = cached.copy(charging = false))
+                                updated = updated.copy(
+                                    snapshot = updated.snapshot.update(BatteryFeatureState(substituted)),
+                                    caseBatteryCached = true,
+                                )
+                            } else {
+                                updated = updated.copy(
+                                    snapshot = updated.snapshot.update(featureState),
+                                    caseBatteryCached = false,
+                                )
+                            }
+                        }
+                    } else {
+                        updated = updated.copy(snapshot = updated.snapshot.update(featureState))
+                    }
                 }
                 is ProtocolEvent.UnknownFrame -> Unit
             }

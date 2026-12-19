@@ -46,6 +46,7 @@ object MultiBrandModelCatalog {
         ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds 5", HuaweiEarbudAdapter.ID, true),
         ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds 5i", HuaweiCh16EarbudAdapter.ID, true),
         ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds 6i", HuaweiEarbudAdapter.ID, true),
+        ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds 7", HuaweiEarbudAdapter.ID, true),
         ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds Pro", HuaweiEarbudAdapter.ID, true),
         ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds Pro 2", HuaweiEarbudAdapter.ID, true),
         ThirdPartyModelSpec("华为", "huawei", "HUAWEI FreeBuds Pro 3", HuaweiEarbudAdapter.ID, true),
@@ -139,5 +140,10 @@ object MultiBrandModelCatalog {
         ThirdPartyModelSpec("Technics", "others", "Technics EAH-AZ60", TechnicsEarbudAdapter.ID, true),
         ThirdPartyModelSpec("Technics", "others", "Technics EAH-AZ60M2", TechnicsEarbudAdapter.ID, true),
         ThirdPartyModelSpec("Technics", "others", "Technics EAH-AZ80", TechnicsEarbudAdapter.ID, true),
+
+        // 森海塞尔 Sennheiser
+        ThirdPartyModelSpec("森海塞尔", "others", "MOMENTUM 4 Wireless", SennheiserMomentum4Adapter.ID, true),
+        ThirdPartyModelSpec("森海塞尔", "others", "ACCENTUM Wireless", SennheiserAccentumAdapter.ID, true),
+        ThirdPartyModelSpec("森海塞尔", "others", "ACCENTUM True Wireless", SennheiserAccentumTwsAdapter.ID, true),
     )
 }

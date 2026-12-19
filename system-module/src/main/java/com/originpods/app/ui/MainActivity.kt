@@ -130,6 +130,7 @@ data class RemoteTelemetryUi(
     val left: Int = -1,
     val right: Int = -1,
     val box: Int = -1,
+    val boxCached: Boolean = false,
     val chargingState: Int = 0,
     val noiseMode: NoiseMode? = null,
     val firmware: String? = null,
@@ -156,6 +157,7 @@ class MainActivity : ComponentActivity() {
                 left = intent.getIntExtra("left", prev?.left ?: -1),
                 right = intent.getIntExtra("right", prev?.right ?: -1),
                 box = intent.getIntExtra("box", prev?.box ?: -1),
+                boxCached = intent.getBooleanExtra("box_cached", prev?.boxCached ?: false),
                 chargingState = intent.getIntExtra("charging_state", prev?.chargingState ?: 0),
                 noiseMode = mode,
                 firmware = intent.getStringExtra("firmware") ?: prev?.firmware,
@@ -395,6 +397,7 @@ private data class SessionCardModel(
     val left: Int,
     val right: Int,
     val box: Int,
+    val boxCached: Boolean = false,
     val noiseMode: NoiseMode?,
     val firmware: String?,
 )
@@ -425,6 +428,7 @@ private fun DashboardContent(
                 left = bat?.left?.percent ?: -1,
                 right = bat?.right?.percent ?: -1,
                 box = bat?.case?.percent ?: -1,
+                boxCached = s.caseBatteryCached,
                 noiseMode = s.snapshot.get<NoiseModeFeatureState>()?.mode,
                 firmware = s.snapshot.get<FirmwareFeatureState>()?.version,
             )
@@ -440,6 +444,7 @@ private fun DashboardContent(
                 left = if (r.left >= 0) r.left else (prev?.left ?: -1),
                 right = if (r.right >= 0) r.right else (prev?.right ?: -1),
                 box = if (r.box >= 0) r.box else (prev?.box ?: -1),
+                boxCached = r.boxCached,
                 noiseMode = r.noiseMode ?: prev?.noiseMode,
                 firmware = r.firmware ?: prev?.firmware,
             )
@@ -568,7 +573,7 @@ private fun DashboardContent(
                         ) {
                             BatteryTile("左耳", session.left, colors, Modifier.weight(1f))
                             BatteryTile("右耳", session.right, colors, Modifier.weight(1f))
-                            BatteryTile("充电盒", session.box, colors, Modifier.weight(1f))
+                            BatteryTile("充电盒", session.box, colors, Modifier.weight(1f), cached = session.boxCached)
                         }
 
                         val modeLabel = when (session.noiseMode) {
@@ -606,6 +611,7 @@ private fun BatteryTile(
     percent: Int,
     colors: com.itos.coui.layout.CouiPageColors,
     modifier: Modifier = Modifier,
+    cached: Boolean = false,
 ) {
     Column(
         modifier = modifier
@@ -621,7 +627,7 @@ private fun BatteryTile(
         )
         Spacer(Modifier.height(2.dp))
         Text(
-            text = label,
+            text = if (cached && percent >= 0) "$label (缓存)" else label,
             kind = CouiTextKind.ItemSummary,
             color = colors.summary,
         )
@@ -679,6 +685,7 @@ private fun SettingsContent(
     val colors = CouiPageDefaults.themeColors(dark)
 
     val modelCount = remember { OppoModelCatalog.allModels().size }
+    val retainCaseBattery by OriginLogStore.retainCaseBattery.collectAsState()
     var yieldEnabled by remember { mutableStateOf(true) }
     var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
     var showUpdateDialog by remember { mutableStateOf(false) }
@@ -773,6 +780,15 @@ private fun SettingsContent(
                     summary = "检测到欢律、智慧生活、Sony Sound Connect、Galaxy Wearable 等启动时自动让出通道",
                     checked = yieldEnabled,
                     onCheckedChange = { yieldEnabled = it },
+                    colors = colors,
+                    dark = dark,
+                )
+                Divider(color = colors.divider)
+                CouiSwitchItem(
+                    title = "保留充电盒电量",
+                    summary = "合盖无法读取盒电量时保留本次连接最后读数，断开蓝牙后清除",
+                    checked = retainCaseBattery,
+                    onCheckedChange = { OriginLogStore.setRetainCaseBattery(context, it) },
                     colors = colors,
                     dark = dark,
                 )
