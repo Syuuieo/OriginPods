@@ -13,6 +13,12 @@ open class HuaweiEarbudAdapter : StandardEarbudAdapter() {
         ControlAppCatalog.huaweiSmartAudio,
         ControlAppCatalog.huaweiAiLife,
     )
+    override val supportsEqualizer: Boolean = true
+    override val supportedToggleCodes: Set<Int> = setOf(
+        OppoWireCodec.FEATURE_IN_EAR,
+        OppoWireCodec.FEATURE_GAME_MODE,
+        OppoWireCodec.FEATURE_DUAL_CONN,
+    )
     override val supportedNoiseModes: Set<NoiseMode> = setOf(
         NoiseMode.ANC,
         NoiseMode.ANC_ADAPTIVE,

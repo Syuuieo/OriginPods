@@ -1,13 +1,11 @@
 package com.originpods.app.runtime
 
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import com.originpods.app.BuildConfig
-import com.originpods.app.hook.OriginPodsXposedEntry
+import com.originpods.app.runtime.ipc.OriginPodsIpc
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -60,8 +58,7 @@ data class LogEntry(
 }
 
 /**
- * Collects OriginPods logs from cross-process broadcasts, local persisted events,
- * and on-demand system `logcat` / LSPosed log capture (with Root fallback to broadcast replay).
+ * Collects IPC diagnostics, persisted events, and on-demand Logcat / LSPosed logs.
  */
 object OriginLogStore {
     private const val MAX_ENTRIES = 1500
@@ -104,17 +101,8 @@ object OriginLogStore {
             val retainCase = prefs.getBoolean(KEY_RETAIN_CASE_BATTERY, false)
             _verboseProtocolLogging.value = verbose
             _retainCaseBattery.value = retainCase
-            OriginDeviceSessionManager.verboseProtocolLogging = verbose
-            OriginDeviceSessionManager.retainCaseBattery = retainCase
-
             loadPersistedEvents(appCtx)
-            registerLogReceiver(appCtx)
-            appCtx.sendBroadcast(
-                Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                    putExtra("verbose_log", verbose)
-                    putExtra("retain_case_battery", retainCase)
-                },
-            )
+            OriginPodsIpc.connect(appCtx, onLog = { receiveLog(appCtx, it) })
             appendInternal(
                 appCtx,
                 LogLevel.INFO,
@@ -132,12 +120,7 @@ object OriginLogStore {
             .putBoolean(KEY_VERBOSE_PROTOCOL, enabled)
             .apply()
         _verboseProtocolLogging.value = enabled
-        OriginDeviceSessionManager.verboseProtocolLogging = enabled
-        appCtx.sendBroadcast(
-            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                putExtra("verbose_log", enabled)
-            },
-        )
+        OriginPodsIpc.sendControl(bluetoothSettings(appCtx))
         appendInternal(
             appCtx,
             LogLevel.INFO,
@@ -154,12 +137,7 @@ object OriginLogStore {
             .putBoolean(KEY_RETAIN_CASE_BATTERY, enabled)
             .apply()
         _retainCaseBattery.value = enabled
-        OriginDeviceSessionManager.retainCaseBattery = enabled
-        appCtx.sendBroadcast(
-            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                putExtra("retain_case_battery", enabled)
-            },
-        )
+        OriginPodsIpc.sendControl(bluetoothSettings(appCtx))
         appendInternal(
             appCtx,
             LogLevel.INFO,
@@ -167,6 +145,14 @@ object OriginLogStore {
             "Retain case battery set to $enabled",
             "App",
         )
+    }
+
+    internal fun bluetoothSettings(context: Context): Bundle {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return Bundle().apply {
+            putBoolean("verbose_log", prefs.getBoolean(KEY_VERBOSE_PROTOCOL, BuildConfig.DEBUG))
+            putBoolean("retain_case_battery", prefs.getBoolean(KEY_RETAIN_CASE_BATTERY, false))
+        }
     }
 
     fun append(
@@ -181,12 +167,10 @@ object OriginLogStore {
 
     suspend fun captureSystemLogs(context: Context): String = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
-        appCtx.sendBroadcast(
-            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                putExtra("request_logs", true)
-                putExtra("request_state", true)
-            },
-        )
+        OriginPodsIpc.sendControl(Bundle().apply {
+            putBoolean("request_logs", true)
+            putBoolean("request_state", true)
+        })
         delay(250L)
 
         val tagsFilter =
@@ -219,7 +203,7 @@ object OriginLogStore {
                         entry.message.contains("OriginPods", ignoreCase = true) ||
                         entry.message.contains("com.originpods", ignoreCase = true)
                 }
-            filtered to "跨进程广播缓存 + 应用 Logcat (无 Root)"
+            filtered to "诊断缓存 + 应用 Logcat (无 Root)"
         }
 
         synchronized(lock) {
@@ -265,31 +249,17 @@ object OriginLogStore {
         return sb.toString()
     }
 
-    private fun registerLogReceiver(appCtx: Context) {
-        runCatching {
-            val filter = IntentFilter(OriginPodsXposedEntry.ACTION_LOG)
-            appCtx.registerReceiver(
-                object : BroadcastReceiver() {
-                    override fun onReceive(ctx: Context, intent: Intent) {
-                        val batch = intent.getStringArrayListExtra("batch_lines")
-                        if (!batch.isNullOrEmpty()) {
-                            val parsed = batch.mapNotNull { parsePersistedLine(it) }
-                            if (parsed.isNotEmpty()) {
-                                mergeBatchEntries(appCtx, parsed)
-                            }
-                            return
-                        }
-                        val priority = intent.getIntExtra("priority", Log.INFO)
-                        val tag = intent.getStringExtra("tag") ?: "OriginPods"
-                        val message = intent.getStringExtra("message") ?: return
-                        val source = intent.getStringExtra("source") ?: "Hook"
-                        appendInternal(appCtx, LogLevel.fromPriority(priority), tag, message, source)
-                    }
-                },
-                filter,
-                Context.RECEIVER_EXPORTED,
-            )
+    private fun receiveLog(appCtx: Context, entry: Bundle) {
+        val batch = entry.getStringArrayList("batch_lines")
+        if (!batch.isNullOrEmpty()) {
+            mergeBatchEntries(appCtx, batch.mapNotNull(::parsePersistedLine))
+            return
         }
+        val priority = entry.getInt("priority", Log.INFO)
+        val tag = entry.getString("tag") ?: "OriginPods"
+        val message = entry.getString("message") ?: return
+        val source = entry.getString("source") ?: "Hook"
+        appendInternal(appCtx, LogLevel.fromPriority(priority), tag, message, source)
     }
 
     private fun mergeBatchEntries(appCtx: Context, incoming: List<LogEntry>) {

@@ -1,13 +1,12 @@
 package com.originpods.app.hook
 
 import android.bluetooth.BluetoothDevice
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.originpods.app.runtime.ipc.OriginPodsIpc
 import com.originpods.integration.EarbudAdapterRegistry
 import com.originpods.integration.EarbudIdentity
 import com.originpods.integration.NoiseMode
@@ -29,8 +28,6 @@ class VivoTwsHook(
     private val cachedStates = ConcurrentHashMap<String, RemotePodState>()
     private val supportedNameCache = ConcurrentHashMap<String, Boolean>()
     @Volatile
-    private var appContext: Context? = null
-    @Volatile
     private var capturedModel: Int = 0
     @Volatile
     private var activePresenterRef: java.lang.ref.WeakReference<Any>? = null
@@ -51,8 +48,7 @@ class VivoTwsHook(
                     .invoke(null) as? Context
             }.getOrNull()
             if (app != null) {
-                appContext = app
-                registerStateReceiver(app)
+                OriginPodsIpc.connect(app, onState = ::receiveState)
             }
         }, 1000L)
 
@@ -242,11 +238,15 @@ class VivoTwsHook(
                 org.json.JSONObject().apply {
                     put("noise_mode_config", noiseMode)
                     put("reduce_noise_model_config", reduceModel)
-                    put("wear_monitor_switch", 1)
+                    if (OppoWireCodec.FEATURE_IN_EAR in state.supportedToggleCodes) {
+                        state.toggles[OppoWireCodec.FEATURE_IN_EAR]?.let {
+                            put("wear_monitor_switch", if (it) 1 else 0)
+                        }
+                    }
                     put("attr", org.json.JSONObject().put("model", model))
                 }.toString()
             }
-            "get_connection_state" -> "1"
+            "get_connection_state" -> if (cachedStates.containsKey(mac)) "1" else "0"
             "set_noise_mode" -> {
                 val parts = param.split(",").mapNotNull { it.trim().toIntOrNull() }
                 val mode = when (parts.getOrNull(0)) {
@@ -261,68 +261,54 @@ class VivoTwsHook(
                     }
                     else -> NoiseMode.ANC
                 }
-                cachedStates[mac] = state.copy(noiseMode = mode)
-                appContext?.sendBroadcast(
-                    Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                        putExtra("mac", mac)
-                        putExtra("noise_mode", mode.name)
-                    },
-                )
-                "0"
+                if (OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                    putString("mac", mac)
+                    putString("noise_mode", mode.name)
+                })) "0" else "-1"
             }
             "set_low_latency_gaming" -> {
-                appContext?.sendBroadcast(
-                    Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                        putExtra("mac", mac)
-                        putExtra("feature_code", OppoWireCodec.FEATURE_GAME_MODE)
-                        putExtra("feature_enabled", param == "1")
-                    },
-                )
-                "0"
+                if (OppoWireCodec.FEATURE_GAME_MODE !in state.supportedToggleCodes) return "-1"
+                if (OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                    putString("mac", mac)
+                    putInt("feature_code", OppoWireCodec.FEATURE_GAME_MODE)
+                    putBoolean("feature_enabled", param == "1")
+                })) "0" else "-1"
             }
             "set_audio_play", "set_audio_play_state" -> {
-                appContext?.sendBroadcast(
-                    Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                        putExtra("mac", mac)
-                        putExtra("find_buds", param == "1")
-                    },
-                )
-                "0"
+                if (!state.supportsFindBuds) return "-1"
+                if (OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                    putString("mac", mac)
+                    putBoolean("find_buds", param == "1")
+                })) "0" else "-1"
             }
             "set_audio_effect" -> {
+                if (!state.supportsEqualizer) return "-1"
                 val preset = when (param.toIntOrNull()) {
                     1 -> 28
                     2 -> 29
                     3 -> 34
                     else -> 26
                 }
-                appContext?.sendBroadcast(
-                    Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                        putExtra("mac", mac)
-                        putExtra("eq_preset", preset)
-                    },
-                )
-                "0"
+                if (OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                    putString("mac", mac)
+                    putInt("eq_preset", preset)
+                })) "0" else "-1"
             }
             "set_wear_monitor_switch", "set_wear_monitor" -> {
-                appContext?.sendBroadcast(
-                    Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                        putExtra("mac", mac)
-                        putExtra("feature_code", OppoWireCodec.FEATURE_IN_EAR)
-                        putExtra("feature_enabled", param == "1")
-                    },
-                )
-                "0"
+                if (OppoWireCodec.FEATURE_IN_EAR !in state.supportedToggleCodes) return "-1"
+                if (OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                    putString("mac", mac)
+                    putInt("feature_code", OppoWireCodec.FEATURE_IN_EAR)
+                    putBoolean("feature_enabled", param == "1")
+                })) "0" else "-1"
             }
             "set_noise_anti_wind_switch", "set_anti_wind" -> {
-                appContext?.sendBroadcast(
-                    Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                        putExtra("mac", mac)
-                        putExtra("feature_code", OppoWireCodec.FEATURE_WIND_NOISE)
-                        putExtra("feature_enabled", param == "1")
-                    },
-                )
-                "0"
+                if (OppoWireCodec.FEATURE_WIND_NOISE !in state.supportedToggleCodes) return "-1"
+                if (OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                    putString("mac", mac)
+                    putInt("feature_code", OppoWireCodec.FEATURE_WIND_NOISE)
+                    putBoolean("feature_enabled", param == "1")
+                })) "0" else "-1"
             }
             else -> null
         }
@@ -400,9 +386,8 @@ class VivoTwsHook(
             val result = chain.proceed()
             val service = chain.thisObject
             if (service is Context) {
-                appContext = service.applicationContext
                 OriginConnectCenterBridge.attachVivoAdapterService(service)
-                registerStateReceiver(service.applicationContext)
+                OriginPodsIpc.connect(service.applicationContext, onState = ::receiveState)
             }
             result
         }
@@ -473,65 +458,48 @@ class VivoTwsHook(
     }
 
     private fun forwardActionToBluetooth(actionJson: String): Boolean {
-        if (!actionJson.contains("twsconn_noice_reduction")) return false
-        val targetMac = cachedStates.keys.firstOrNull { actionJson.contains(it) }
-            ?: cachedStates.keys.firstOrNull()
-            ?: return false
-        val mode = when {
-            actionJson.contains("key_auto") || actionJson.contains("adaptive", ignoreCase = true) -> NoiseMode.ANC_ADAPTIVE
-            actionJson.contains("key_noice_reduction") || actionJson.contains("noise_reduction") || actionJson.contains("anc", ignoreCase = true) -> NoiseMode.ANC
-            actionJson.contains("key_transparent") || actionJson.contains("transparency", ignoreCase = true) || actionJson.contains("hear") -> NoiseMode.TRANSPARENCY
-            actionJson.contains("key_close") || actionJson.contains("off", ignoreCase = true) || actionJson.contains("close") -> NoiseMode.OFF
+        val action = runCatching { org.json.JSONObject(actionJson) }.getOrNull() ?: return false
+        if (action.optString("serviceId") != OriginConnectCenterBridge.SERVICE_NOISE_CONTROL) return false
+        val targetMac = action.optString("deviceId")
+        if (!cachedStates.containsKey(targetMac)) return false
+        val mode = when (action.optString("option")) {
+            "key_noice_reduction", "anc" -> NoiseMode.ANC
+            "key_auto", "adaptive" -> NoiseMode.ANC_ADAPTIVE
+            "key_transparent", "transparency" -> NoiseMode.TRANSPARENCY
+            "key_close", "off" -> NoiseMode.OFF
             else -> return false
         }
-        val ctx = appContext ?: return false
-        ctx.sendBroadcast(
-            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                putExtra("mac", targetMac)
-                putExtra("noise_mode", mode.name)
-            },
-        )
-        module.log(Log.INFO, TAG, "forwarded control mac=$targetMac mode=$mode")
-        return true
+        return OriginPodsIpc.sendEarbudControl(Bundle().apply {
+            putString("mac", targetMac)
+            putString("noise_mode", mode.name)
+        })
     }
 
-    private fun registerStateReceiver(context: Context) {
-        HookLogBridge.attach(context)
-        val filter = IntentFilter(OriginPodsXposedEntry.ACTION_STATE_CHANGED)
-        runCatching {
-            context.registerReceiver(
-                object : BroadcastReceiver() {
-                    override fun onReceive(ctx: Context, intent: Intent) {
-                        val mac = intent.getStringExtra("mac") ?: return
-                        val name = intent.getStringExtra("name") ?: mac
-                        val prev = cachedStates[mac]
-                        val next = RemotePodState(
-                            mac = mac,
-                            name = name,
-                            left = intent.getIntExtra("left", prev?.left ?: -1),
-                            right = intent.getIntExtra("right", prev?.right ?: -1),
-                            box = intent.getIntExtra("box", prev?.box ?: -1),
-                            chargingState = intent.getIntExtra("charging_state", prev?.chargingState ?: 0),
-                            noiseMode = intent.getStringExtra("noise_mode")
-                                ?.let { runCatching { NoiseMode.valueOf(it) }.getOrNull() }
-                                ?: prev?.noiseMode,
-                        )
-                        cachedStates[mac] = next
-                        OriginConnectCenterBridge.pushState(mac, next)
-                        if (next.left >= 0 || next.right >= 0 || next.box >= 0) {
-                            pushBatteryToActivePresenter(mac, next)
-                        }
-                        HookLogBridge.log(module, Log.INFO, TAG, "updated state in VivoTws mac=$mac L=${next.left} R=${next.right}", "VivoTws")
-                    }
-                },
-                filter,
-                Context.RECEIVER_EXPORTED,
-            )
-            context.sendBroadcast(
-                Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                    putExtra("request_state", true)
-                },
-            )
+    private fun receiveState(state: Bundle) {
+        val mac = state.getString("mac") ?: return
+        if (state.getBoolean("disconnected")) {
+            cachedStates.remove(mac)
+            return
+        }
+        val keys = state.getIntArray("toggles_keys") ?: intArrayOf()
+        val values = state.getBooleanArray("toggles_vals") ?: booleanArrayOf()
+        val next = RemotePodState(
+            mac = mac,
+            name = state.getString("name") ?: mac,
+            left = state.getInt("left", -1),
+            right = state.getInt("right", -1),
+            box = state.getInt("box", -1),
+            chargingState = state.getInt("charging_state"),
+            noiseMode = state.getString("noise_mode")?.let { runCatching { NoiseMode.valueOf(it) }.getOrNull() },
+            supportsFindBuds = state.getBoolean("supports_find"),
+            supportsEqualizer = state.getBoolean("supports_eq"),
+            supportedToggleCodes = state.getIntArray("supported_toggle_codes")?.toSet().orEmpty(),
+            toggles = keys.zip(values.asIterable()).toMap(),
+        )
+        cachedStates[mac] = next
+        OriginConnectCenterBridge.pushState(mac, next)
+        if (next.left >= 0 || next.right >= 0 || next.box >= 0) {
+            pushBatteryToActivePresenter(mac, next)
         }
     }
 

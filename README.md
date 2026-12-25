@@ -30,8 +30,8 @@ OriginPods 是面向 **vivo OriginOS（支持 OriginOS 6 / OriginOS 7）** 的�
 ### 会话与协议边界
 
 - OriginPods **不会**替换 Android 的 A2DP/HFP 音频链路，不会转发音频流，也不会持续扫描蓝牙。
-- 单一私有 RFCOMM 控制通道由系统蓝牙进程（`com.android.bluetooth`）统一维护，支持即时建连、单 Profile 断开防误杀、退避自动重连与状态保活，并通过跨进程广播向连接中心、`VivoTws` 与模块界面同步状态，避免多进程抢占连接。
-- 通过内置型号目录与 `0x8103` Product ID 响应动态映射各型号的降噪控制位，并保留官方控制 App（如欢律 HeyMelody）运行时退避机制。
+- 系统蓝牙进程（`com.android.bluetooth`）为每副耳机维护一个私有控制会话，处理 A2DP/HFP 连接变化和退避重连。连接中心、`VivoTws` 与模块界面通过经过调用方鉴权的 Binder 服务同步状态。
+- 通过内置型号目录与 `0x8103` Product ID 响应动态映射各型号的降噪控制位。
 
 ## 兼容性概览
 
@@ -59,7 +59,7 @@ OriginPods 是面向 **vivo OriginOS（支持 OriginOS 6 / OriginOS 7）** 的�
 
 ## 安装与使用
 
-1. 前往 [GitHub Releases](https://github.com/Syuuieo/OriginPods/releases/latest) 下载最新版 `OriginPods`（默认同时提供正式版 `release` 与调试版 `debug` APK，日常使用推荐正式版）。
+1. 前往 [GitHub Releases](https://github.com/Syuuieo/OriginPods/releases/latest) 下载最新版 `OriginPods` 正式签名版 APK。
 2. 打开 **LSPosed 管理器 → 模块 → OriginPods**，启用模块并勾选上述作用域。
 3. **重启手机**使系统进程加载 Hook。
 4. 在系统蓝牙中连接受支持的耳机，即可在连接中心卡片与系统设置蓝牙详情页中直接使用。
@@ -67,9 +67,11 @@ OriginPods 是面向 **vivo OriginOS（支持 OriginOS 6 / OriginOS 7）** 的�
 ## 构建说明
 
 ```powershell
-# 运行单元测试并同时构建 Debug 与正式签名版 APK
-.\gradlew.bat :protocol:testDebugUnitTest :integration:testDebugUnitTest :system-module:assembleDebug :system-module:assembleRelease
+# 运行单元测试并构建调试 APK
+.\gradlew.bat :protocol:testDebugUnitTest :integration:testDebugUnitTest :system-module:testDebugUnitTest :system-module:assembleDebug
 ```
+
+构建签名 Release APK 时，在项目根目录的本地 `keystore.properties` 中填写 `storeFile`、`storePassword`、`keyAlias` 和 `keyPassword`。CI 可使用 `ORIGINPODS_KEYSTORE`、`ORIGINPODS_STORE_PASSWORD`、`ORIGINPODS_KEY_ALIAS` 和 `ORIGINPODS_KEY_PASSWORD`。配置完成后运行 `.\gradlew.bat :system-module:assembleRelease`。
 
 ## 开源协议
 

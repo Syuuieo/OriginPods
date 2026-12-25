@@ -8,6 +8,9 @@ abstract class EarbudAdapter {
     open val privateProtocolRequired: Boolean = false
     open val transportReadiness: TransportReadiness = TransportReadiness.SYSTEM_ONLY
     open val supportedNoiseModes: Set<NoiseMode> = emptySet()
+    open val supportsFindBuds: Boolean = false
+    open val supportsEqualizer: Boolean = false
+    open val supportedToggleCodes: Set<Int> = emptySet()
     open val transports: List<EarbudTransportSpec> = emptyList()
     open val formFactor: HeadsetFormFactor = HeadsetFormFactor.TWS
     open val featureStateContract: DeviceFeatureStateContract = EmptyDeviceFeatureStateContract

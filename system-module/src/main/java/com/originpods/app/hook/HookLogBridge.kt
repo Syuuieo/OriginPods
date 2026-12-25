@@ -1,29 +1,21 @@
 package com.originpods.app.hook
 
-import android.content.Context
-import android.content.Intent
+import android.os.Bundle
 import android.util.Log
+import com.originpods.app.runtime.ipc.OriginPodsIpc
 import io.github.libxposed.api.XposedModule
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Buffers hook/RFCOMM log lines inside the hooked process and forwards them to the OriginPods UI
- * via [OriginPodsXposedEntry.ACTION_LOG] so diagnostics work even when the UI process lacks Root.
+ * Buffers hook/RFCOMM log lines and forwards them to the app's diagnostics store.
  */
 object HookLogBridge {
     private const val MAX_RING_LINES = 300
     private val ringBuffer = ArrayDeque<String>(MAX_RING_LINES)
     private val timeFormat = ThreadLocal.withInitial {
         SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
-    }
-
-    @Volatile
-    var context: Context? = null
-
-    fun attach(ctx: Context) {
-        context = ctx.applicationContext ?: ctx
     }
 
     fun log(
@@ -46,7 +38,7 @@ object HookLogBridge {
         }
         Log.println(priority, tag, fullMessage)
 
-        val singleLine = fullMessage.replace('\r', ' ').replace('\n', '|').trim()
+        val singleLine = fullMessage.replace('\r', ' ').replace('\n', '|').trim().take(2048)
         val ts = timeFormat.get()?.format(Date()) ?: "00-00 00:00:00.000"
         val levelChar = when {
             priority >= Log.ERROR -> 'E'
@@ -62,28 +54,20 @@ object HookLogBridge {
             ringBuffer.addLast(formatted)
         }
 
-        val ctx = context ?: return
-        runCatching {
-            ctx.sendBroadcast(
-                Intent(OriginPodsXposedEntry.ACTION_LOG).apply {
-                    putExtra("priority", priority)
-                    putExtra("tag", tag)
-                    putExtra("message", singleLine)
-                    putExtra("source", source)
-                },
-            )
-        }
+        OriginPodsIpc.publishLog(Bundle().apply {
+            putInt("priority", priority)
+            putString("tag", tag)
+            putString("message", singleLine)
+            putString("source", source)
+        })
     }
 
-    fun replayToApp(ctx: Context) {
+    fun replayToApp() {
         val snapshot = synchronized(ringBuffer) { ArrayList(ringBuffer) }
-        if (snapshot.isEmpty()) return
-        runCatching {
-            ctx.sendBroadcast(
-                Intent(OriginPodsXposedEntry.ACTION_LOG).apply {
-                    putStringArrayListExtra("batch_lines", snapshot)
-                },
-            )
+        for (batch in snapshot.chunked(40)) {
+            OriginPodsIpc.publishLog(Bundle().apply {
+                putStringArrayList("batch_lines", ArrayList(batch))
+            })
         }
     }
 }

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.originpods.integration.BatteryFeatureState
 import com.originpods.integration.BatteryReading
@@ -12,207 +13,294 @@ import com.originpods.integration.DeviceFeatureSnapshot
 import com.originpods.integration.EarbudAdapter
 import com.originpods.integration.EarbudAdapterRegistry
 import com.originpods.integration.EarbudIdentity
+import com.originpods.integration.EarbudTransportSpec
 import com.originpods.integration.L2capEndpointSpec
 import com.originpods.integration.NoiseMode
 import com.originpods.integration.ProtocolEvent
+import com.originpods.integration.ProtocolSession
 import com.originpods.integration.RfcommEndpointSpec
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.concurrent.ConcurrentHashMap
 
 data class ActiveDeviceSessionState(
     val identity: EarbudIdentity,
     val adapter: EarbudAdapter,
     val snapshot: DeviceFeatureSnapshot = DeviceFeatureSnapshot(),
-    val supportedNoiseModes: Set<NoiseMode> = emptySet(),
+    val supportedNoiseModes: Set<NoiseMode> = adapter.supportedNoiseModes,
     val handshakeAccepted: Boolean = false,
+    val controlReady: Boolean = false,
     val caseBatteryCached: Boolean = false,
 )
 
 object OriginDeviceSessionManager {
     private const val TAG = "OriginPods.Session"
-    private const val MAX_RECONNECT_ATTEMPTS = 5
-    private val RECONNECT_DELAYS_MS = longArrayOf(2000L, 4000L, 8000L, 15000L, 30000L)
+    private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+    private val reconnectDelays = longArrayOf(2000L, 4000L, 8000L, 15000L, 30000L)
+
+    private class Connection(
+        val device: BluetoothDevice,
+        val endpoints: List<EarbudTransportSpec>,
+        var state: ActiveDeviceSessionState,
+    ) {
+        var transport: RfcommTransport? = null
+        var reconnectAttempts = 0
+        var reconnect: Runnable? = null
+        var watchdog: Runnable? = null
+        var pendingExpiration: Runnable? = null
+        var caseBattery: BatteryReading? = null
+        val pending = PendingControls(SystemClock::elapsedRealtime, timeoutMillis = 5_000L, capacity = 16)
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val sessions = ConcurrentHashMap<String, RfcommTransport>()
-    private val knownDevices = ConcurrentHashMap<String, BluetoothDevice>()
-    private val reconnectAttempts = ConcurrentHashMap<String, Int>()
-    private val pendingReconnects = ConcurrentHashMap<String, Runnable>()
-    private val cachedCaseBattery = ConcurrentHashMap<String, BatteryReading>()
+    private val connections = HashMap<String, Connection>()
     private val _activeDevices = MutableStateFlow<Map<String, ActiveDeviceSessionState>>(emptyMap())
-    val activeDevices: StateFlow<Map<String, ActiveDeviceSessionState>> = _activeDevices.asStateFlow()
+    val activeDevices = _activeDevices.asStateFlow()
 
     @Volatile
     var retainCaseBattery: Boolean = false
     @Volatile
     var verboseProtocolLogging: Boolean = false
-    var disabledAdapterIds: Set<String> = emptySet()
     var onSessionUpdated: ((String, ActiveDeviceSessionState) -> Unit)? = null
+    var onSessionClosed: ((String) -> Unit)? = null
     var onLog: ((Int, String, String) -> Unit)? = null
 
-    private fun log(priority: Int, message: String) {
-        Log.println(priority, TAG, message)
-        onLog?.invoke(priority, TAG, message)
-    }
-
     @SuppressLint("MissingPermission")
+    @Synchronized
     fun onDeviceConnected(device: BluetoothDevice) {
-        val address = device.address ?: return
-        pendingReconnects.remove(address)?.let { mainHandler.removeCallbacks(it) }
-        val existing = sessions[address]
-        if (existing != null && existing.isRunning) return
-        existing?.stop()
+        val mac = device.address ?: return
+        if (connections.containsKey(mac)) return
 
         val uuids = runCatching { device.uuids?.map { it.uuid.toString() } }.getOrNull().orEmpty()
         val btClass = runCatching { device.bluetoothClass }.getOrNull()
         val identity = EarbudIdentity(
-            address = address,
+            address = mac,
             deviceName = runCatching { device.name }.getOrNull(),
             serviceUuids = uuids,
             majorDeviceClass = btClass?.majorDeviceClass,
             deviceClass = btClass?.deviceClass,
         )
-        val adapter = EarbudAdapterRegistry.resolve(identity, disabledAdapterIds) ?: return
-        log(Log.INFO, "matched ${identity.deviceName} ($address) -> ${adapter.id}")
-        knownDevices[address] = device
-
-        val existingState = _activeDevices.value[address]
-        val initialState = existingState?.copy(identity = identity, adapter = adapter)
-            ?: ActiveDeviceSessionState(identity = identity, adapter = adapter)
-        _activeDevices.value = _activeDevices.value + (address to initialState)
-
-        val session = adapter.createProtocolSession() ?: return
-        val endpoints = adapter.transports.filter {
-            it is RfcommEndpointSpec || it is L2capEndpointSpec
-        }
+        val adapter = EarbudAdapterRegistry.resolve(identity) ?: return
+        val endpoints = adapter.transports.filter { it is RfcommEndpointSpec || it is L2capEndpointSpec }
         if (endpoints.isEmpty()) return
+        val protocol = adapter.createProtocolSession() ?: return
+        val connection = Connection(device, endpoints, ActiveDeviceSessionState(identity, adapter))
+        connections[mac] = connection
+        log(Log.INFO, "matched ${identity.deviceName} ($mac) -> ${adapter.id}")
+        updateState(mac, connection, connection.state)
+        connect(mac, connection, protocol)
+    }
 
-        val transport = RfcommTransport(
-            device = device,
-            endpoints = endpoints,
-            session = session,
-            onEvents = { events -> handleEvents(address, events) },
-            onClosed = { scheduleReconnectIfActive(address) },
+    @Synchronized
+    fun onDeviceDisconnected(mac: String?) {
+        val connection = connections.remove(mac ?: return) ?: return
+        connection.reconnect?.let(mainHandler::removeCallbacks)
+        connection.watchdog?.let(mainHandler::removeCallbacks)
+        connection.pendingExpiration?.let(mainHandler::removeCallbacks)
+        connection.transport?.stop()
+        connection.pending.clear()
+        _activeDevices.value -= mac
+        mainHandler.post {
+            if (!_activeDevices.value.containsKey(mac)) onSessionClosed?.invoke(mac)
+        }
+    }
+
+    @Synchronized
+    internal fun sendRequest(
+        mac: String,
+        request: ControlRequest,
+        onWritten: (Boolean) -> Unit = {},
+    ): ControlDispatch {
+        val connection = connections[mac] ?: return ControlDispatch.NOT_CONNECTED
+        val adapter = connection.state.adapter
+        val supported = when (request) {
+            is ControlRequest.SetFindBuds -> adapter.supportsFindBuds
+            is ControlRequest.SetEqPreset -> adapter.supportsEqualizer
+            is ControlRequest.SetFeatureToggle -> request.featureCode in adapter.supportedToggleCodes
+            else -> true
+        }
+        if (!supported) return ControlDispatch.UNSUPPORTED
+        val transport = connection.transport
+        if (transport != null && connection.state.controlReady) {
+            val status = dispatch(mac, connection, transport, request, onWritten)
+            if (status != ControlDispatch.NOT_READY) return status
+        }
+        val status = connection.pending.offer(request, onWritten)
+        if (status == ControlDispatch.QUEUED) {
+            schedulePendingExpiration(mac, connection)
+            if (transport == null && connection.reconnect == null) {
+                val protocol = connection.state.adapter.createProtocolSession()
+                if (protocol != null) {
+                    connection.reconnectAttempts = 0
+                    connect(mac, connection, protocol)
+                }
+            }
+        }
+        return if (status == ControlDispatch.QUEUED) ControlDispatch.WAITING else status
+    }
+
+    private fun connect(mac: String, connection: Connection, protocol: ProtocolSession) {
+        lateinit var transport: RfcommTransport
+        transport = RfcommTransport(
+            device = connection.device,
+            endpoints = connection.endpoints,
+            session = protocol,
+            onEvents = { events -> mainHandler.post { handleEvents(mac, transport, events) } },
+            onReady = { mainHandler.post { scheduleHandshakeTimeout(mac, transport) } },
+            onClosed = { mainHandler.post { onTransportClosed(mac, transport) } },
             verboseLogging = { verboseProtocolLogging },
-            onLog = { p, tag, msg -> onLog?.invoke(p, tag, msg) },
+            onLog = { priority, tag, message -> onLog?.invoke(priority, tag, message) },
         )
-        sessions[address] = transport
+        connection.transport = transport
         transport.start()
     }
 
-    private fun scheduleReconnectIfActive(address: String) {
-        if (!_activeDevices.value.containsKey(address)) return
-        val device = knownDevices[address] ?: return
-        val attempt = reconnectAttempts[address] ?: 0
-        if (attempt >= MAX_RECONNECT_ATTEMPTS) {
-            log(Log.WARN, "RFCOMM reconnect exhausted ($attempt attempts) for $address")
+    @Synchronized
+    private fun scheduleHandshakeTimeout(mac: String, transport: RfcommTransport) {
+        val connection = connections[mac]?.takeIf { it.transport === transport } ?: return
+        if (connection.state.controlReady) return
+        val timeout = Runnable {
+            synchronized(this) {
+                if (connections[mac]?.transport === transport && !connection.state.controlReady) {
+                    log(Log.WARN, "RFCOMM handshake timed out for $mac")
+                    transport.stop()
+                }
+            }
+        }
+        connection.watchdog = timeout
+        mainHandler.postDelayed(timeout, HANDSHAKE_TIMEOUT_MS)
+    }
+
+    @Synchronized
+    private fun onTransportClosed(mac: String, transport: RfcommTransport) {
+        val connection = connections[mac]?.takeIf { it.transport === transport } ?: return
+        connection.transport = null
+        connection.watchdog?.let(mainHandler::removeCallbacks)
+        connection.watchdog = null
+        val state = connection.state
+        if (state.controlReady || state.handshakeAccepted) {
+            updateState(mac, connection, state.copy(controlReady = false, handshakeAccepted = false))
+        }
+        val delay = reconnectDelays.getOrNull(connection.reconnectAttempts++)
+        if (delay == null) {
+            log(Log.WARN, "RFCOMM reconnect exhausted for $mac")
+            connection.pending.clear()
             return
         }
-        if (pendingReconnects.containsKey(address)) return
-        reconnectAttempts[address] = attempt + 1
-        val delayMs = RECONNECT_DELAYS_MS[attempt.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
-        log(Log.INFO, "scheduling RFCOMM reconnect #${attempt + 1} for $address in ${delayMs}ms")
-        val task = Runnable {
-            pendingReconnects.remove(address)
-            if (_activeDevices.value.containsKey(address)) {
-                onDeviceConnected(device)
+        val retry = Runnable {
+            synchronized(this) {
+                if (connections[mac] !== connection || connection.transport != null) return@synchronized
+                connection.reconnect = null
+                val protocol = connection.state.adapter.createProtocolSession() ?: return@synchronized
+                connect(mac, connection, protocol)
             }
         }
-        pendingReconnects[address] = task
-        mainHandler.postDelayed(task, delayMs)
+        connection.reconnect = retry
+        mainHandler.postDelayed(retry, delay)
     }
 
-    fun onDeviceDisconnected(address: String?) {
-        if (address.isNullOrBlank()) return
-        pendingReconnects.remove(address)?.let { mainHandler.removeCallbacks(it) }
-        reconnectAttempts.remove(address)
-        knownDevices.remove(address)
-        cachedCaseBattery.remove(address)
-        sessions.remove(address)?.stop()
-        _activeDevices.value = _activeDevices.value - address
-    }
-
-    fun sendRequest(address: String, request: ControlRequest) {
-        val transport = sessions[address]
-        if (transport != null && transport.send(request)) return
-        val device = transport?.device ?: return
-        log(Log.INFO, "restarting RFCOMM transport before sending $request to $address")
-        transport.stop()
-        sessions.remove(address)
-        onDeviceConnected(device)
-        sessions[address]?.send(request)
-    }
-
-    fun tryHandleConnectCenterAction(actionJson: String): Boolean {
-        if (!actionJson.contains("twsconn_noice_reduction")) return false
-        val targetAddress = _activeDevices.value.keys.firstOrNull() ?: return false
-        val mode = when {
-            actionJson.contains("anc", ignoreCase = true) || actionJson.contains("noise_reduction") -> NoiseMode.ANC
-            actionJson.contains("transparency", ignoreCase = true) || actionJson.contains("hear") -> NoiseMode.TRANSPARENCY
-            actionJson.contains("off", ignoreCase = true) || actionJson.contains("close") -> NoiseMode.OFF
-            else -> return false
-        }
-        sendRequest(targetAddress, ControlRequest.SetNoiseMode(mode))
-        return true
-    }
-
-    private fun handleEvents(address: String, events: List<ProtocolEvent>) {
-        val current = _activeDevices.value[address] ?: return
-        var updated = current
-        events.forEach { event ->
+    @Synchronized
+    private fun handleEvents(mac: String, transport: RfcommTransport, events: List<ProtocolEvent>) {
+        val connection = connections[mac]?.takeIf { it.transport === transport } ?: return
+        val previous = connection.state
+        var state = previous
+        for (event in events) {
             when (event) {
-                ProtocolEvent.HandshakeAccepted -> {
-                    reconnectAttempts.remove(address)
-                    updated = updated.copy(handshakeAccepted = true)
-                }
+                ProtocolEvent.HandshakeAccepted -> state = state.copy(handshakeAccepted = true, controlReady = true)
                 ProtocolEvent.HandshakeRejected -> {
-                    updated = updated.copy(handshakeAccepted = false)
+                    connection.pending.clear()
+                    transport.stop()
+                    return
                 }
-                is ProtocolEvent.ProductIdentified -> Unit
                 is ProtocolEvent.CapabilitiesIdentified -> {
-                    if (event.noiseModes.isNotEmpty()) {
-                        updated = updated.copy(supportedNoiseModes = event.noiseModes)
-                    }
+                    if (event.noiseModes.isNotEmpty()) state = state.copy(supportedNoiseModes = event.noiseModes)
                 }
                 is ProtocolEvent.FeatureStateChanged -> {
-                    reconnectAttempts.remove(address)
-                    val featureState = event.state
-                    if (featureState is BatteryFeatureState) {
-                        val battery = featureState.battery
-                        if (battery.case.percent != null) {
-                            cachedCaseBattery[address] = battery.case
-                            updated = updated.copy(
-                                snapshot = updated.snapshot.update(featureState),
-                                caseBatteryCached = false,
-                            )
-                        } else {
-                            val cached = if (retainCaseBattery) cachedCaseBattery[address] else null
-                            if (cached != null) {
-                                val substituted = battery.copy(case = cached.copy(charging = false))
-                                updated = updated.copy(
-                                    snapshot = updated.snapshot.update(BatteryFeatureState(substituted)),
-                                    caseBatteryCached = true,
-                                )
-                            } else {
-                                updated = updated.copy(
-                                    snapshot = updated.snapshot.update(featureState),
-                                    caseBatteryCached = false,
-                                )
-                            }
-                        }
-                    } else {
-                        updated = updated.copy(snapshot = updated.snapshot.update(featureState))
-                    }
+                    state = applyFeature(connection, state, event).copy(controlReady = true)
                 }
-                is ProtocolEvent.UnknownFrame -> Unit
+                is ProtocolEvent.ProductIdentified, is ProtocolEvent.UnknownFrame -> Unit
             }
         }
-        if (verboseProtocolLogging && events.isNotEmpty()) {
-            log(Log.DEBUG, "events($address): ${events.joinToString { it.javaClass.simpleName }}")
+        if (verboseProtocolLogging) {
+            log(Log.DEBUG, "events($mac): ${events.joinToString { it.javaClass.simpleName }}")
         }
-        _activeDevices.value = _activeDevices.value + (address to updated)
-        onSessionUpdated?.invoke(address, updated)
+        if (state != previous) updateState(mac, connection, state)
+        if (!previous.controlReady && state.controlReady) {
+            connection.reconnectAttempts = 0
+            connection.watchdog?.let(mainHandler::removeCallbacks)
+            connection.watchdog = null
+            for (entry in connection.pending.drain()) {
+                val status = dispatch(mac, connection, transport, entry.request, entry.onWritten)
+                if (status != ControlDispatch.QUEUED) entry.onWritten(false)
+            }
+            schedulePendingExpiration(mac, connection)
+        }
+    }
+
+    private fun applyFeature(
+        connection: Connection,
+        state: ActiveDeviceSessionState,
+        event: ProtocolEvent.FeatureStateChanged,
+    ): ActiveDeviceSessionState {
+        val feature = event.state
+        if (feature !is BatteryFeatureState) return state.copy(snapshot = state.snapshot.update(feature))
+        val battery = feature.battery
+        if (battery.case.percent != null) connection.caseBattery = battery.case
+        val cached = connection.caseBattery?.takeIf { battery.case.percent == null && retainCaseBattery }
+        val reported = if (cached == null) battery else battery.copy(case = cached.copy(charging = false))
+        return state.copy(
+            snapshot = state.snapshot.update(BatteryFeatureState(reported)),
+            caseBatteryCached = cached != null,
+        )
+    }
+
+    private fun dispatch(
+        mac: String,
+        connection: Connection,
+        transport: RfcommTransport,
+        request: ControlRequest,
+        onWritten: (Boolean) -> Unit,
+    ): ControlDispatch = transport.send(request) { written ->
+        mainHandler.post {
+            val stillCurrent = synchronized(this) {
+                val current = connections[mac]
+                current === connection && current.transport === transport
+            }
+            if (written && stillCurrent) {
+                log(Log.DEBUG, "RFCOMM wrote $request to $mac")
+                onWritten(true)
+            } else {
+                log(Log.WARN, "RFCOMM did not complete $request for $mac")
+                onWritten(false)
+            }
+        }
+    }
+
+    private fun schedulePendingExpiration(mac: String, connection: Connection) {
+        connection.pendingExpiration?.let(mainHandler::removeCallbacks)
+        connection.pendingExpiration = null
+        val deadline = connection.pending.nextDeadline ?: return
+        val task = Runnable {
+            synchronized(this) {
+                if (connections[mac] === connection) {
+                    connection.pending.expire()
+                    schedulePendingExpiration(mac, connection)
+                }
+            }
+        }
+        connection.pendingExpiration = task
+        mainHandler.postDelayed(task, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+    }
+
+    private fun updateState(mac: String, connection: Connection, state: ActiveDeviceSessionState) {
+        connection.state = state
+        _activeDevices.value += mac to state
+        mainHandler.post {
+            if (_activeDevices.value[mac] === state) onSessionUpdated?.invoke(mac, state)
+        }
+    }
+
+    private fun log(priority: Int, message: String) {
+        Log.println(priority, TAG, message)
+        onLog?.invoke(priority, TAG, message)
     }
 }

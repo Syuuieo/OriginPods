@@ -1,14 +1,8 @@
 package com.originpods.app.ui
 
-import android.Manifest
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -53,7 +47,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,7 +70,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import com.itos.coui.dialog.CouiDialogAction
 import com.itos.coui.dialog.CouiDialogActionColors
 import com.itos.coui.dialog.CouiDialogActionStyle
@@ -102,16 +94,12 @@ import com.itos.coui.topappbar.TopAppBar
 import com.itos.coui.topappbar.TopAppBarButton
 import com.itos.coui.topappbar.TopAppBarButtonGroup
 import com.originpods.app.BuildConfig
-import com.originpods.app.hook.OriginPodsXposedEntry
 import com.originpods.app.runtime.LogEntry
 import com.originpods.app.runtime.LogLevel
-import com.originpods.app.runtime.OriginDeviceSessionManager
 import com.originpods.app.runtime.OriginLogStore
-import com.originpods.integration.BatteryFeatureState
+import com.originpods.app.runtime.ipc.OriginPodsIpc
 import com.originpods.integration.EarbudAdapterRegistry
-import com.originpods.integration.FirmwareFeatureState
 import com.originpods.integration.NoiseMode
-import com.originpods.integration.NoiseModeFeatureState
 import com.originpods.integration.OppoModelCatalog
 import com.originpods.integration.OppoModelSpec
 import java.net.HttpURLConnection
@@ -127,6 +115,9 @@ import org.json.JSONObject
 data class RemoteTelemetryUi(
     val mac: String,
     val name: String,
+    val adapterId: String,
+    val adapterName: String,
+    val handshakeReady: Boolean,
     val left: Int = -1,
     val right: Int = -1,
     val box: Int = -1,
@@ -137,116 +128,39 @@ data class RemoteTelemetryUi(
 )
 
 class MainActivity : ComponentActivity() {
-    private val remoteStates = mutableStateMapOf<String, RemoteTelemetryUi>()
-    private var receiverRegistered = false
-
-    private val stateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            val mac = intent.getStringExtra("mac") ?: return
-            // BluetoothProcessHook (com.android.bluetooth) owns the single RFCOMM session;
-            // close any fallback local socket in the UI process so they never compete.
-            OriginDeviceSessionManager.onDeviceDisconnected(mac)
-            val name = intent.getStringExtra("name") ?: mac
-            val prev = remoteStates[mac]
-            val mode = intent.getStringExtra("noise_mode")
-                ?.let { runCatching { NoiseMode.valueOf(it) }.getOrNull() }
-                ?: prev?.noiseMode
-            remoteStates[mac] = RemoteTelemetryUi(
-                mac = mac,
-                name = name,
-                left = intent.getIntExtra("left", prev?.left ?: -1),
-                right = intent.getIntExtra("right", prev?.right ?: -1),
-                box = intent.getIntExtra("box", prev?.box ?: -1),
-                boxCached = intent.getBooleanExtra("box_cached", prev?.boxCached ?: false),
-                chargingState = intent.getIntExtra("charging_state", prev?.chargingState ?: 0),
-                noiseMode = mode,
-                firmware = intent.getStringExtra("firmware") ?: prev?.firmware,
-            )
-        }
-    }
-
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) scanConnectedHeadsets()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         OriginLogStore.init(this)
         enableEdgeToEdge()
-        if (!receiverRegistered) {
-            registerReceiver(
-                stateReceiver,
-                IntentFilter(OriginPodsXposedEntry.ACTION_STATE_CHANGED),
-                Context.RECEIVER_EXPORTED,
-            )
-            receiverRegistered = true
-        }
-        sendBroadcast(
-            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                putExtra("request_state", true)
-            },
-        )
-        window.decorView.postDelayed({ ensureBluetoothPermissionAndScan() }, 100L)
-
         setContent {
+            val snapshots by OriginPodsIpc.states.collectAsState()
+            val remoteStates = remember(snapshots) {
+                snapshots.mapValues { (mac, state) ->
+                    RemoteTelemetryUi(
+                        mac = mac,
+                        name = state.getString("name") ?: mac,
+                        adapterId = state.getString("adapter_id") ?: "remote-session",
+                        adapterName = state.getString("adapter_name") ?: "蓝牙后台进程",
+                        handshakeReady = state.getBoolean("control_ready"),
+                        left = state.getInt("left", -1),
+                        right = state.getInt("right", -1),
+                        box = state.getInt("box", -1),
+                        boxCached = state.getBoolean("box_cached"),
+                        chargingState = state.getInt("charging_state"),
+                        noiseMode = state.getString("noise_mode")?.let { runCatching { NoiseMode.valueOf(it) }.getOrNull() },
+                        firmware = state.getString("firmware"),
+                    )
+                }
+            }
             CouiTheme {
                 OriginPodsApp(
                     remoteStates = remoteStates,
                     onRefreshRequested = {
-                        ensureBluetoothPermissionAndScan()
-                        sendBroadcast(
-                            Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                                putExtra("request_state", true)
-                            },
-                        )
+                        OriginPodsIpc.sendControl(Bundle().apply { putBoolean("request_state", true) })
                     },
                 )
             }
         }
-    }
-
-    override fun onDestroy() {
-        if (receiverRegistered) {
-            runCatching { unregisterReceiver(stateReceiver) }
-            receiverRegistered = false
-        }
-        super.onDestroy()
-    }
-
-    private fun ensureBluetoothPermissionAndScan() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            scanConnectedHeadsets()
-        } else {
-            permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-    }
-
-    private fun scanConnectedHeadsets() {
-        val manager = getSystemService(BluetoothManager::class.java) ?: return
-        val adapter = manager.adapter ?: return
-        adapter.getProfileProxy(
-            this,
-            object : BluetoothProfile.ServiceListener {
-                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                    runCatching {
-                        proxy.connectedDevices.forEach { device ->
-                            val addr = device.address
-                            if (addr != null && !remoteStates.containsKey(addr)) {
-                                OriginDeviceSessionManager.onDeviceConnected(device)
-                            }
-                        }
-                    }
-                    adapter.closeProfileProxy(profile, proxy)
-                }
-
-                override fun onServiceDisconnected(profile: Int) = Unit
-            },
-            BluetoothProfile.A2DP,
-        )
     }
 }
 
@@ -409,47 +323,27 @@ private fun DashboardContent(
     onOpenSupportedDevices: () -> Unit,
     contentPadding: PaddingValues,
 ) {
-    val activeDevices by OriginDeviceSessionManager.activeDevices.collectAsState()
     val modelCount = remember { OppoModelCatalog.allModels().size }
     val adapterCount = remember { EarbudAdapterRegistry.catalog().size }
     val dark = CouiTheme.isDark
     val colors = CouiPageDefaults.themeColors(dark)
 
-    val sessions = remember(activeDevices, remoteStates.toMap()) {
-        val map = linkedMapOf<String, SessionCardModel>()
-        activeDevices.forEach { (mac, s) ->
-            val bat = s.snapshot.get<BatteryFeatureState>()?.battery
-            map[mac] = SessionCardModel(
-                mac = mac,
-                name = s.identity.deviceName ?: mac,
-                adapterName = s.adapter.displayName,
-                adapterId = s.adapter.id,
-                handshakeReady = s.handshakeAccepted,
-                left = bat?.left?.percent ?: -1,
-                right = bat?.right?.percent ?: -1,
-                box = bat?.case?.percent ?: -1,
-                boxCached = s.caseBatteryCached,
-                noiseMode = s.snapshot.get<NoiseModeFeatureState>()?.mode,
-                firmware = s.snapshot.get<FirmwareFeatureState>()?.version,
+    val sessions = remember(remoteStates) {
+        remoteStates.values.map { state ->
+            SessionCardModel(
+                mac = state.mac,
+                name = state.name,
+                adapterName = state.adapterName,
+                adapterId = state.adapterId,
+                handshakeReady = state.handshakeReady,
+                left = state.left,
+                right = state.right,
+                box = state.box,
+                boxCached = state.boxCached,
+                noiseMode = state.noiseMode,
+                firmware = state.firmware,
             )
         }
-        remoteStates.forEach { (mac, r) ->
-            val prev = map[mac]
-            map[mac] = SessionCardModel(
-                mac = mac,
-                name = r.name,
-                adapterName = prev?.adapterName ?: "蓝牙后台进程",
-                adapterId = prev?.adapterId ?: "remote-session",
-                handshakeReady = true,
-                left = if (r.left >= 0) r.left else (prev?.left ?: -1),
-                right = if (r.right >= 0) r.right else (prev?.right ?: -1),
-                box = if (r.box >= 0) r.box else (prev?.box ?: -1),
-                boxCached = r.boxCached,
-                noiseMode = r.noiseMode ?: prev?.noiseMode,
-                firmware = r.firmware ?: prev?.firmware,
-            )
-        }
-        map.values.toList()
     }
 
     LazyColumn(
@@ -561,7 +455,7 @@ private fun DashboardContent(
                                 )
                             }
                             StatusPill(
-                                text = if (session.handshakeReady) "已握手" else "连接中",
+                                text = if (session.handshakeReady) "控制已就绪" else "控制连接中",
                                 accent = if (session.handshakeReady) Color(0xFF1A9E52) else colors.accent,
                             )
                         }
@@ -705,7 +599,7 @@ private fun SettingsContent(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         val allEntries = OriginLogStore.entries.value
-        val summary = buildActiveSessionSummary(remoteStates, OriginDeviceSessionManager.activeDevices.value)
+        val summary = buildActiveSessionSummary(remoteStates)
         val text = OriginLogStore.buildExportText(context, allEntries, summary)
         val ok = runCatching {
             context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -1529,21 +1423,11 @@ private fun AboutScreen(
     }
 }
 
-private fun buildActiveSessionSummary(
-    remoteStates: Map<String, RemoteTelemetryUi>,
-    activeDevices: Map<String, com.originpods.app.runtime.ActiveDeviceSessionState>,
-): String {
-    val lines = mutableListOf<String>()
-    remoteStates.forEach { (mac, r) ->
-        lines += "[BT Hook] ${r.name} ($mac) L=${r.left} R=${r.right} B=${r.box} mode=${r.noiseMode} fw=${r.firmware ?: "-"}"
+private fun buildActiveSessionSummary(remoteStates: Map<String, RemoteTelemetryUi>): String =
+    remoteStates.values.joinToString("\n") { state ->
+        "[BT Hook] ${state.name} (${state.mac}) adapter=${state.adapterId} ready=${state.handshakeReady} " +
+            "L=${state.left} R=${state.right} B=${state.box} mode=${state.noiseMode} fw=${state.firmware ?: "-"}"
     }
-    activeDevices.forEach { (mac, s) ->
-        val battery = s.snapshot.get<BatteryFeatureState>()?.battery
-        val mode = s.snapshot.get<NoiseModeFeatureState>()?.mode
-        lines += "[Local] ${s.identity.deviceName ?: mac} ($mac) adapter=${s.adapter.id} handshake=${s.handshakeAccepted} L=${battery?.left?.percent} R=${battery?.right?.percent} B=${battery?.case?.percent} mode=$mode"
-    }
-    return lines.joinToString("\n")
-}
 
 @Composable
 private fun LogViewerScreen(
@@ -1562,7 +1446,6 @@ private fun LogViewerScreen(
     val entries by OriginLogStore.entries.collectAsState()
     val captureSource by OriginLogStore.lastCaptureSource.collectAsState()
     val verboseProtocol by OriginLogStore.verboseProtocolLogging.collectAsState()
-    val localActiveDevices by OriginDeviceSessionManager.activeDevices.collectAsState()
 
     var query by rememberSaveable { mutableStateOf("") }
     var errorsOnly by rememberSaveable { mutableStateOf(false) }
@@ -1584,7 +1467,7 @@ private fun LogViewerScreen(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val summary = buildActiveSessionSummary(remoteStates, localActiveDevices)
+        val summary = buildActiveSessionSummary(remoteStates)
         val text = OriginLogStore.buildExportText(context, filtered.asReversed(), summary)
         val ok = runCatching {
             context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -1695,7 +1578,7 @@ private fun LogViewerScreen(
                     active = false,
                     colors = colors,
                     onClick = {
-                        val summary = buildActiveSessionSummary(remoteStates, localActiveDevices)
+                        val summary = buildActiveSessionSummary(remoteStates)
                         val text = OriginLogStore.buildExportText(context, filtered.asReversed(), summary)
                         clipboard.setText(AnnotatedString(text))
                         Toast.makeText(context, "已复制 ${filtered.size} 条日志", Toast.LENGTH_SHORT).show()

@@ -1,6 +1,25 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+}
+
+val releaseProperties = Properties()
+rootProject.file("keystore.properties").takeIf { it.isFile }?.reader(Charsets.UTF_8)?.use { releaseProperties.load(it) }
+
+fun releaseSigningValue(key: String, vararg environmentVariables: String): String? =
+    environmentVariables.firstNotNullOfOrNull { providers.environmentVariable(it).orNull }
+        ?: releaseProperties.getProperty(key)
+
+val releaseStore = releaseSigningValue("storeFile", "ORIGINPODS_KEYSTORE")
+val releaseStorePassword = releaseSigningValue("storePassword", "ORIGINPODS_STORE_PASSWORD", "ORIGINPODS_STORE_PASS")
+val releaseKeyAlias = releaseSigningValue("keyAlias", "ORIGINPODS_KEY_ALIAS")
+val releaseKeyPassword = releaseSigningValue("keyPassword", "ORIGINPODS_KEY_PASSWORD", "ORIGINPODS_KEY_PASS")
+val signingValues = listOf(releaseStore, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+val signingConfigured = signingValues.all { !it.isNullOrBlank() }
+check(signingConfigured || signingValues.all { it.isNullOrBlank() }) {
+    "Complete all four OriginPods release signing settings."
 }
 
 android {
@@ -26,12 +45,12 @@ android {
         localeFilters += listOf("zh", "zh-rCN", "en")
     }
 
-    signingConfigs {
-        create("release") {
-            storeFile = file("../originpods-release.jks")
-            storePassword = System.getenv("ORIGINPODS_STORE_PASS") ?: "OriginPods2026!"
-            keyAlias = "originpods"
-            keyPassword = System.getenv("ORIGINPODS_KEY_PASS") ?: "OriginPods2026!"
+    if (signingConfigured) {
+        signingConfigs.create("release") {
+            storeFile = rootProject.file(requireNotNull(releaseStore))
+            storePassword = releaseStorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
             enableV2Signing = true
             enableV3Signing = true
         }
@@ -46,7 +65,7 @@ android {
             isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -55,6 +74,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         buildConfig = true
         compose = true
     }

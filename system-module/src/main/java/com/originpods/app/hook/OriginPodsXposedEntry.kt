@@ -45,9 +45,6 @@ class OriginPodsXposedEntry : XposedModule() {
         const val PKG_VIVO_TWS = "com.android.vivo.tws.vivotws"
         const val PKG_CONNECT_CENTER = "com.vivo.connbase.connectcenter"
         const val PKG_CONNECT_CENTER_SYSUI = "com.vivo.connbase.sysui"
-        const val ACTION_STATE_CHANGED = "com.originpods.app.ACTION_STATE_CHANGED"
-        const val ACTION_CONTROL = "com.originpods.app.ACTION_CONTROL"
-        const val ACTION_LOG = "com.originpods.app.ACTION_LOG"
     }
 }
 

@@ -5,6 +5,12 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <queries>
+        <package android:name="com.android.bluetooth" />
+        <package android:name="com.vivo.connbase.connectcenter" />
+        <package android:name="com.android.vivo.tws.vivotws" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:label="@string/app_name"
@@ -20,6 +26,10 @@
         <meta-data
             android:name="xposedminversion"
             android:value="93" />
+
+        <service
+            android:name=".runtime.ipc.OriginPodsBrokerService"
+            android:exported="true" />
 
         <activity
             android:name=".ui.MainActivity"

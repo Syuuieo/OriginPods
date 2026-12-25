@@ -4,6 +4,14 @@ import com.originpods.protocol.oppo.OppoWireCodec
 
 /** Shared classic OPO protocol behavior. Each brand supplies its own identity and matching rule. */
 abstract class OpoProtocolAdapter : StandardEarbudAdapter() {
+    final override val supportsFindBuds: Boolean = true
+    final override val supportsEqualizer: Boolean = true
+    final override val supportedToggleCodes: Set<Int> = setOf(
+        OppoWireCodec.FEATURE_IN_EAR,
+        OppoWireCodec.FEATURE_GAME_MODE,
+        OppoWireCodec.FEATURE_DUAL_CONN,
+        OppoWireCodec.FEATURE_WIND_NOISE,
+    )
     abstract override val id: String
     abstract override val displayName: String
     abstract override val resolution: AdapterResolution

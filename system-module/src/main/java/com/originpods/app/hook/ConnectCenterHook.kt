@@ -1,13 +1,11 @@
 package com.originpods.app.hook
 
-import android.app.Application
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.originpods.app.runtime.ipc.OriginPodsIpc
 import com.originpods.integration.NoiseMode
 import io.github.libxposed.api.XposedModule
 import java.util.concurrent.ConcurrentHashMap
@@ -20,6 +18,10 @@ data class RemotePodState(
     val box: Int = -1,
     val chargingState: Int = 0,
     val noiseMode: NoiseMode? = null,
+    val supportsFindBuds: Boolean = false,
+    val supportsEqualizer: Boolean = false,
+    val supportedToggleCodes: Set<Int> = emptySet(),
+    val toggles: Map<Int, Boolean> = emptyMap(),
 )
 
 /**
@@ -51,40 +53,27 @@ class ConnectCenterHook(
             }.getOrNull()
             if (app != null) {
                 contextRef = app
-                registerStateReceiver(app)
+                OriginPodsIpc.connect(app, onState = ::receiveState)
             }
         }, 1000L)
 
         hookControlParse()
     }
 
-    private fun registerStateReceiver(context: Context) {
-        HookLogBridge.attach(context)
-        val filter = IntentFilter(OriginPodsXposedEntry.ACTION_STATE_CHANGED)
-        context.registerReceiver(
-            object : BroadcastReceiver() {
-                override fun onReceive(ctx: Context, intent: Intent) {
-                    val mac = intent.getStringExtra("mac") ?: return
-                    val name = intent.getStringExtra("name") ?: mac
-                    val prev = cachedStates[mac]
-                    val left = intent.getIntExtra("left", prev?.left ?: -1)
-                    val right = intent.getIntExtra("right", prev?.right ?: -1)
-                    val box = intent.getIntExtra("box", prev?.box ?: -1)
-                    val cs = intent.getIntExtra("charging_state", prev?.chargingState ?: 0)
-                    val mode = intent.getStringExtra("noise_mode")
-                        ?.let { runCatching { NoiseMode.valueOf(it) }.getOrNull() }
-                        ?: prev?.noiseMode
-                    cachedStates[mac] = RemotePodState(mac, name, left, right, box, cs, mode)
-                    if (intent.hasExtra("ringing")) {
-                        ringingStates[mac] = intent.getBooleanExtra("ringing", false)
-                    }
-                    HookLogBridge.log(module, Log.INFO, TAG, "received state mac=$mac L=$left R=$right B=$box mode=$mode", "CC")
-                }
-            },
-            filter,
-            Context.RECEIVER_EXPORTED,
+    private fun receiveState(state: Bundle) {
+        val mac = state.getString("mac") ?: return
+        if (state.getBoolean("disconnected")) {
+            cachedStates.remove(mac)
+            ringingStates.remove(mac)
+            return
+        }
+        val name = state.getString("name") ?: mac
+        val mode = state.getString("noise_mode")?.let { runCatching { NoiseMode.valueOf(it) }.getOrNull() }
+        cachedStates[mac] = RemotePodState(
+            mac, name, state.getInt("left", -1), state.getInt("right", -1),
+            state.getInt("box", -1), state.getInt("charging_state"), mode, state.getBoolean("supports_find"),
         )
-        HookLogBridge.log(module, Log.INFO, TAG, "registered state receiver in ConnectCenter", "CC")
+        ringingStates[mac] = state.getBoolean("ringing")
     }
 
     private fun hookControlParse() {
@@ -391,28 +380,17 @@ class ConnectCenterHook(
             val serviceId = obj.optString("serviceId")
             if (serviceId != "vdfs_find_earphone" && serviceId != "twsconn_find_earphone") return false
             val mac = obj.optString("deviceId").takeIf { it.isNotEmpty() } ?: return false
-            if (!cachedStates.containsKey(mac)) return false
+            if (cachedStates[mac]?.supportsFindBuds != true) return false
             val option = obj.optString("option")
             val ringing = when (option) {
                 "key_start_ring" -> true
                 "key_stop_ring" -> false
                 else -> return false
             }
-            ringingStates[mac] = ringing
-            val ctx = contextRef ?: runCatching {
-                Class.forName("android.app.ActivityThread")
-                    .getDeclaredMethod("currentApplication")
-                    .invoke(null) as? Context
-            }.getOrNull()?.also { contextRef = it } ?: return false
-
-            ctx.sendBroadcast(
-                Intent(OriginPodsXposedEntry.ACTION_CONTROL).apply {
-                    putExtra("mac", mac)
-                    putExtra("find_buds", ringing)
-                },
-            )
-            module.log(Log.INFO, TAG, "forwarded find_earphone mac=$mac ringing=$ringing")
-            true
+            OriginPodsIpc.sendEarbudControl(Bundle().apply {
+                putString("mac", mac)
+                putBoolean("find_buds", ringing)
+            })
         }.getOrDefault(false)
     }
 
